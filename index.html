@@ -43,6 +43,8 @@
           <button class="ghost" id="pause">Pause</button>
           <button class="ghost" id="discard">Discard</button>
         </div>
+        <button class="link quiet" id="import-btn">Import recordings</button>
+        <input type="file" id="import-input" multiple hidden>
       </section>
 
       <p class="notice" id="setup-notice" hidden>
@@ -106,6 +108,20 @@
 
       <footer class="sheet-foot">
         <button value="save" class="primary">Save</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog id="import" aria-labelledby="import-title">
+    <form method="dialog">
+      <header class="sheet-head">
+        <h2 id="import-title">Import recordings</h2>
+      </header>
+      <p class="help">Check when each one was recorded. It will be written out and added to your journal on that day.</p>
+      <ul class="import-list" id="import-list"></ul>
+      <footer class="sheet-foot row end">
+        <button value="cancel" class="ghost" formnovalidate>Cancel</button>
+        <button value="ok" class="primary" id="import-ok">Add to journal</button>
       </footer>
     </form>
   </dialog>

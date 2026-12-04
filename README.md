@@ -59,6 +59,21 @@ Open it from the home screen, tap the gear, and paste the Gemini key, repo (`you
 Optional: in Google Cloud console, restrict the API key to the *Generative Language API* and to
 your Pages domain as an HTTP referrer.
 
+## Importing recordings from iPhone Voice Memos
+
+1. In Voice Memos, open a recording, tap **⋯ → Share → Save to Files**. To do several at once,
+   tap **Edit** in the list, select them, then **Share → Save to Files**.
+2. In the app, tap **Import recordings** under the record button and pick the files.
+3. Check the dates and tap **Add to journal**.
+
+The recording time is read from inside the `.m4a` file, so it's usually already right. If the
+app could only use the file's saved date, it says *please check the date*. Importing the same
+file twice is caught and skipped.
+
+Recordings over about 14 MB go through Gemini's Files API rather than being sent inline. Gemini
+deletes uploaded files after 48 hours. Voice Memos' *Lossless* quality setting makes very large
+files, so keep it on *Compressed*. Multi-track `.qta` recordings can't be read by Gemini.
+
 ## Run locally
 
 ```sh
@@ -73,6 +88,7 @@ python3 -m http.server 8000   # then open http://localhost:8000
 |---|---|
 | `app.js` | UI, recording flow, transcription and backup queue |
 | `recorder.js` | MediaRecorder with pause, a level meter and a screen wake lock |
+| `import.js` | Reads picked audio files and finds when each was recorded |
 | `gemini.js` | Transcription prompt and the `generateContent` call |
 | `github.js` | Markdown + audio backup through the GitHub contents API |
 | `db.js` | IndexedDB storage |

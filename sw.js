@@ -1,14 +1,16 @@
 // Serves the app shell from cache so it opens instantly and offline, and refreshes
 // the cache in the background so updates arrive on the next launch.
 // Requests to Gemini and GitHub are cross-origin and pass straight through.
-const CACHE = 'mornings-v1';
+const CACHE = 'mornings-v2';
 const SHELL = [
-  './', 'index.html', 'styles.css', 'app.js', 'db.js', 'util.js', 'gemini.js', 'github.js', 'recorder.js',
+  './', 'index.html', 'styles.css', 'app.js', 'db.js', 'util.js', 'gemini.js', 'github.js', 'recorder.js', 'import.js',
   'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png',
 ];
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  // cache: 'reload' skips the HTTP cache, so an update never installs stale files.
+  const requests = SHELL.map((url) => new Request(url, { cache: 'reload' }));
+  event.waitUntil(caches.open(CACHE).then((c) => c.addAll(requests)).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (event) => {

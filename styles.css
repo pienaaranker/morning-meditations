@@ -189,6 +189,16 @@ body[data-rec="paused"] .timer { color: var(--text); }
 
 .rec-actions { display: flex; gap: 10px; margin-top: 20px; }
 
+.link.quiet {
+  margin-top: 18px;
+  color: var(--muted);
+  font-size: .88rem;
+  text-decoration-color: var(--faint);
+}
+body[data-rec="recording"] #import-btn,
+body[data-rec="paused"] #import-btn,
+body[data-rec="starting"] #import-btn { visibility: hidden; }
+
 /* Keep the journal quiet while you speak. */
 body[data-rec="recording"] .entries,
 body[data-rec="paused"] .entries,
@@ -470,6 +480,22 @@ fieldset .row { margin-top: 16px; }
 #storage-info { margin-top: 22px; }
 
 .sheet-foot { display: flex; justify-content: flex-end; margin-top: 22px; }
+
+#import form { padding: 8px 22px 22px; }
+#import .sheet-head { padding: 12px 0 4px; }
+
+.import-list { margin: 16px 0 0; padding: 0; list-style: none; }
+.import-list li { padding: 14px 0; border-top: 1px solid var(--line); }
+.import-name {
+  margin: 0;
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.import-meta { margin: 2px 0 0; color: var(--muted); font-size: .85rem; }
+.import-list li.skip .import-meta { color: var(--danger); }
+.import-list label { margin-top: 10px; }
 
 .confirm { width: min(380px, calc(100vw - 32px)); }
 .confirm form { padding: 22px; }

@@ -58,7 +58,16 @@ export function fileStem(ts) {
 
 export function audioExt(mimeType = '') {
   const base = mimeType.split(';')[0].trim();
-  return { 'audio/webm': 'webm', 'audio/ogg': 'ogg', 'audio/mp4': 'm4a', 'audio/mpeg': 'mp3', 'audio/wav': 'wav' }[base] ?? 'audio';
+  return {
+    'audio/webm': 'webm', 'audio/ogg': 'ogg', 'audio/mp4': 'm4a', 'audio/mpeg': 'mp3', 'audio/wav': 'wav',
+    'audio/aac': 'aac', 'audio/flac': 'flac', 'audio/aiff': 'aiff',
+  }[base] ?? 'audio';
+}
+
+/** Value for an <input type="datetime-local">, in local time. */
+export function toLocalInput(ts) {
+  const d = new Date(ts);
+  return `${dayKey(ts)}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 export function blobToBase64(blob) {

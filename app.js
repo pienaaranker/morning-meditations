@@ -2,7 +2,8 @@ import * as db from './db.js';
 import { transcribe, DEFAULT_MODEL } from './gemini.js';
 import * as github from './github.js';
 import { Recorder } from './recorder.js';
-import { audioExt, dayKey, dayLabel, escapeHtml, fileStem, fmtClock, fmtDuration, longDate, timeLabel } from './util.js';
+import { ACCEPT, readFiles } from './import.js';
+import { audioExt, dayKey, dayLabel, escapeHtml, fileStem, fmtClock, fmtDuration, longDate, timeLabel, toLocalInput } from './util.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 
@@ -145,6 +146,76 @@ $('#discard').addEventListener('click', async () => {
 window.addEventListener('beforeunload', (e) => {
   if (recState === 'recording' || recState === 'paused') e.preventDefault();
 });
+
+// ---------------------------------------------------------------- importing recordings
+
+const importInput = $('#import-input');
+importInput.accept = ACCEPT;
+$('#import-btn').addEventListener('click', () => importInput.click());
+
+importInput.addEventListener('change', async () => {
+  const files = [...importInput.files];
+  importInput.value = '';
+  if (!files.length) return;
+
+  const items = await readFiles(files);
+  const seen = new Set((await db.allEntries()).filter((e) => e.source).map((e) => `${e.source.name}|${e.source.size}`));
+  for (const item of items) {
+    const key = `${item.name}|${item.size}`;
+    if (!item.error && seen.has(key)) item.error = 'Already in your journal';
+    seen.add(key);
+  }
+  if (!(await importDialog(items))) return;
+
+  const added = items.filter((i) => !i.error);
+  for (const item of added) {
+    await db.putEntry({
+      id: crypto.randomUUID(),
+      createdAt: item.createdAt,
+      duration: item.duration,
+      mimeType: item.mimeType,
+      audio: item.blob,
+      status: 'pending',
+      title: '',
+      transcript: '',
+      rev: 0,
+      source: { name: item.name, size: item.size },
+    });
+  }
+  navigator.storage?.persist?.().catch(() => {});
+  toast(added.length === 1 ? 'Added to your journal.' : `Added ${added.length} recordings to your journal.`);
+  await renderList();
+  processQueue();
+});
+
+const fmtSize = (bytes) => (bytes < 1048576 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / 1048576).toFixed(1)} MB`);
+
+function importDialog(items) {
+  const dlg = $('#import');
+  const usable = items.filter((i) => !i.error).length;
+  $('#import-list').innerHTML = items.map((item, i) => `
+    <li class="${item.error ? 'skip' : ''}">
+      <p class="import-name">${escapeHtml(item.name)}</p>
+      <p class="import-meta">${item.error
+        ? escapeHtml(item.error)
+        : `${fmtDuration(item.duration)} · ${fmtSize(item.size)}${item.dateSource === 'file' ? ' · please check the date' : ''}`}</p>
+      ${item.error ? '' : `<label>Recorded <input type="datetime-local" data-index="${i}" value="${toLocalInput(item.createdAt)}" required></label>`}
+    </li>`).join('');
+  $('#import-ok').disabled = !usable;
+  $('#import-ok').textContent = usable > 1 ? `Add ${usable} to journal` : 'Add to journal';
+  dlg.returnValue = '';
+  dlg.showModal();
+  return new Promise((resolve) => dlg.addEventListener('close', () => {
+    if (dlg.returnValue !== 'ok') { resolve(false); return; }
+    for (const input of dlg.querySelectorAll('input[data-index]')) {
+      const item = items[input.dataset.index];
+      const ts = new Date(input.value).getTime();
+      // Only replace the time if it was changed, so the original seconds survive.
+      if (Number.isFinite(ts) && input.value !== toLocalInput(item.createdAt)) item.createdAt = ts;
+    }
+    resolve(true);
+  }, { once: true }));
+}
 
 // ---------------------------------------------------------------- transcription + backup queue
 
@@ -535,7 +606,14 @@ async function start() {
   route();
   processQueue();
 
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator) {
+    // When an update has been installed, reload into it, unless you're mid-recording or editing.
+    const hadController = Boolean(navigator.serviceWorker.controller);
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (hadController && recState === 'idle' && !current) location.reload();
+    });
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
 }
 
 start();
