@@ -37,10 +37,24 @@ export async function putEntry(entry) {
   return entry;
 }
 
+/**
+ * Reads and writes the entry in one transaction, so two updates at once can't undo each other.
+ * `patch` is an object, or a synchronous function of the current entry that returns one.
+ */
 export async function updateEntry(id, patch) {
-  const entry = await getEntry(id);
-  if (!entry) return null;
-  return putEntry({ ...entry, ...(typeof patch === 'function' ? patch(entry) : patch) });
+  const s = await store('readwrite');
+  return new Promise((resolve, reject) => {
+    let result = null;
+    const req = s.get(id);
+    req.onsuccess = () => {
+      if (!req.result) return;
+      result = { ...req.result, ...(typeof patch === 'function' ? patch(req.result) : patch) };
+      s.put(result);
+    };
+    s.transaction.oncomplete = () => resolve(result);
+    s.transaction.onerror = () => reject(s.transaction.error);
+    s.transaction.onabort = () => reject(s.transaction.error);
+  });
 }
 
 export async function deleteEntry(id) {

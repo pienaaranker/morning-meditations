@@ -1,10 +1,10 @@
 import * as db from './db.js';
-import { transcribe, DEFAULT_MODEL, MODELS } from './gemini.js';
+import { transcribe, DEFAULT_MODEL, MODELS, TranscriptionError } from './gemini.js';
 import * as github from './github.js';
 import { Recorder } from './recorder.js';
 import { keepAwake } from './wake.js';
 import { ACCEPT, readFiles } from './import.js';
-import { audioExt, dayKey, dayLabel, escapeHtml, fileStem, fmtClock, fmtDuration, longDate, timeLabel, toLocalInput } from './util.js';
+import { audioExt, dayKey, dayLabel, escapeHtml, fileStem, fmtClock, fmtDuration, isReadable, longDate, timeLabel, toLocalInput } from './util.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 
@@ -160,16 +160,28 @@ importInput.addEventListener('change', async () => {
   if (!files.length) return;
 
   const items = await readFiles(files);
-  const seen = new Set((await db.allEntries()).filter((e) => e.source).map((e) => `${e.source.name}|${e.source.size}`));
+  const existing = new Map((await db.allEntries()).filter((e) => e.source).map((e) => [`${e.source.name}|${e.source.size}`, e]));
+  const seen = new Set();
   for (const item of items) {
     const key = `${item.name}|${item.size}`;
-    if (!item.error && seen.has(key)) item.error = 'Already in your journal';
+    const old = existing.get(key);
+    if (item.error) continue;
+    if (seen.has(key)) item.error = 'Picked twice';
+    // Importing a recording again is how you bring back audio this device can no longer read.
+    else if (old) {
+      if (old.audioLost || !(await isReadable(old.audio))) item.replaces = old.id;
+      else item.error = 'Already in your journal';
+    }
     seen.add(key);
   }
   if (!(await importDialog(items))) return;
 
   const added = items.filter((i) => !i.error);
   for (const item of added) {
+    if (item.replaces) {
+      await replaceAudio(item.replaces, item);
+      continue;
+    }
     await db.putEntry({
       id: crypto.randomUUID(),
       createdAt: item.createdAt,
@@ -191,6 +203,41 @@ importInput.addEventListener('change', async () => {
 
 const fmtSize = (bytes) => (bytes < 1048576 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / 1048576).toFixed(1)} MB`);
 
+/** Puts new audio on an existing note whose audio was lost, keeping its date and any text. */
+async function replaceAudio(id, item) {
+  await db.updateEntry(id, (e) => ({
+    audio: item.blob,
+    mimeType: item.mimeType,
+    duration: item.duration || e.duration,
+    source: { name: item.name, size: item.size },
+    audioLost: false,
+    geminiFile: null,
+    syncError: null, syncAttempts: 0, syncRetryAt: null,
+    ...(e.status !== 'done' && { status: 'pending', error: null, attempts: 0, retryAt: null, runId: null }),
+  }));
+}
+
+const replaceInput = $('#replace-input');
+replaceInput.accept = ACCEPT;
+let replaceFor = null;
+replaceInput.addEventListener('change', async () => {
+  const [file] = replaceInput.files;
+  replaceInput.value = '';
+  if (!file || !replaceFor) return;
+  const [item] = await readFiles([file]);
+  if (item.error) { toast(`${file.name}: ${item.error}`); return; }
+  await replaceAudio(replaceFor, item);
+  toast('Recording replaced.');
+  if (current?.id === replaceFor) showDetail(replaceFor);
+  await refresh(replaceFor);
+  processQueue();
+});
+
+function chooseReplacement(id) {
+  replaceFor = id;
+  replaceInput.click();
+}
+
 function importDialog(items) {
   const dlg = $('#import');
   const usable = items.filter((i) => !i.error).length;
@@ -199,8 +246,9 @@ function importDialog(items) {
       <p class="import-name">${escapeHtml(item.name)}</p>
       <p class="import-meta">${item.error
         ? escapeHtml(item.error)
-        : `${fmtDuration(item.duration)} · ${fmtSize(item.size)}${item.dateSource === 'file' ? ' · please check the date' : ''}`}</p>
-      ${item.error ? '' : `<label>Recorded <input type="datetime-local" data-index="${i}" value="${toLocalInput(item.createdAt)}" required></label>`}
+        : `${fmtDuration(item.duration)} · ${fmtSize(item.size)}${item.replaces ? ' · brings back the audio for this note'
+          : item.dateSource === 'file' ? ' · please check the date' : ''}`}</p>
+      ${item.error || item.replaces ? '' : `<label>Recorded <input type="datetime-local" data-index="${i}" value="${toLocalInput(item.createdAt)}" required></label>`}
     </li>`).join('');
   $('#import-ok').disabled = !usable;
   $('#import-ok').textContent = usable > 1 ? `Add ${usable} to journal` : 'Add to journal';
@@ -224,8 +272,6 @@ function importDialog(items) {
 const progress = new Map();
 const AUTO_RETRIES = 4;
 const BACKOFF_MS = [20_000, 60_000, 5 * 60_000, 15 * 60_000];
-let working = false;
-let runAgain = false;
 let retryTimer;
 let running = null; // { id, controller } for the note being written out right now
 // Counts trips to the background, to tell "the phone paused us" apart from real failures.
@@ -233,50 +279,85 @@ let hiddenCount = 0;
 
 const needsSync = (e) => !e.remote?.audioSha || (e.status === 'done' && e.rev !== e.syncedRev);
 const isDue = (e) => e.status === 'pending' && (!e.retryAt || e.retryAt <= Date.now());
+const isSyncDue = (e) => needsSync(e) && !e.audioLost && (!e.syncRetryAt || e.syncRetryAt <= Date.now());
 
-async function processQueue() {
-  if (working) { runAgain = true; return; }
-  working = true;
-  clearTimeout(retryTimer);
-  let release;
-  try {
-    do {
-      runAgain = false;
-      const oldestFirst = (await db.allEntries()).reverse();
-      for (const { id } of oldestFirst) {
-        if (!navigator.onLine) break;
-        let entry = await db.getEntry(id);
-        const cfg = githubConfig();
-        const transcribeNow = entry && isDue(entry) && settings.geminiKey;
-        if (!transcribeNow && !(entry && cfg && needsSync(entry))) continue;
-        release ??= keepAwake();
-        if (transcribeNow) {
-          const result = await runTranscription(entry);
-          if (result.interrupted) break; // carry on when the app is back in front
-          entry = result.entry;
-        }
-        if (entry && cfg && needsSync(entry)) await runSync(cfg, entry);
+/**
+ * Runs `job` one at a time. Kicking it while busy runs it once more afterwards,
+ * so nothing asked for in the meantime is missed.
+ */
+function worker(job) {
+  const w = {
+    busy: false,
+    again: false,
+    async kick() {
+      if (w.busy) { w.again = true; return; }
+      w.busy = true;
+      const release = keepAwake();
+      try {
+        do {
+          w.again = false;
+          await job();
+        } while (w.again);
+      } catch (err) {
+        console.error(err);
+      } finally {
+        w.busy = false;
+        release();
+        scheduleRetry();
       }
-    } while (runAgain);
-  } finally {
-    working = false;
-    release?.();
-    scheduleRetry();
+    },
+  };
+  return w;
+}
+
+// Transcription and backup run separately, so a slow upload to GitHub never holds up a transcript.
+const transcriber = worker(async () => {
+  for (;;) {
+    if (!navigator.onLine || !settings.geminiKey) return;
+    const next = (await db.allEntries()).reverse().find(isDue);
+    if (!next) return;
+    const { interrupted } = await runTranscription(next);
+    if (interrupted) return; // carry on when the app is back in front
   }
+});
+
+const backup = worker(async () => {
+  const cfg = githubConfig();
+  if (!cfg) return;
+  for (const { id } of (await db.allEntries()).reverse()) {
+    if (!navigator.onLine) return;
+    const entry = await db.getEntry(id);
+    if (entry && isSyncDue(entry) && entry.status !== 'transcribing') await runSync(cfg, entry);
+  }
+});
+
+function processQueue() {
+  transcriber.kick();
+  backup.kick();
 }
 
 async function scheduleRetry() {
-  const next = Math.min(...(await db.allEntries()).filter((e) => e.status === 'pending' && e.retryAt > Date.now()).map((e) => e.retryAt));
+  const times = (await db.allEntries()).flatMap((e) => [
+    e.status === 'pending' ? e.retryAt : null,
+    needsSync(e) ? e.syncRetryAt : null,
+  ]).filter((t) => t > Date.now());
   clearTimeout(retryTimer);
-  if (Number.isFinite(next)) retryTimer = setTimeout(processQueue, next - Date.now() + 500);
+  if (times.length) retryTimer = setTimeout(processQueue, Math.min(...times) - Date.now() + 500);
 }
 
+const cancelled = () => new TranscriptionError('Cancelled', { cancelled: true });
+
 async function runTranscription(entry) {
+  // Claim the note. Each run has its own id, and results are only saved while the
+  // note still belongs to that run, so a cancelled or replaced run can't overwrite anything.
+  const runId = crypto.randomUUID();
+  const claimed = await db.updateEntry(entry.id, (e) => (isDue(e) ? { status: 'transcribing', runId } : {}));
+  if (claimed?.runId !== runId || claimed.status !== 'transcribing') return { interrupted: false };
+
   const controller = new AbortController();
   running = { id: entry.id, controller };
-  const model = entry.modelOverride || settings.model;
-  await db.updateEntry(entry.id, { status: 'transcribing' });
-  progress.set(entry.id, { stage: 'preparing', duration: entry.duration });
+  const model = claimed.modelOverride || settings.model;
+  progress.set(entry.id, { stage: 'preparing', duration: claimed.duration });
   $('#working-notice').hidden = false;
   await refresh(entry.id);
 
@@ -284,22 +365,28 @@ async function runTranscription(entry) {
   let patch;
   let interrupted = false;
   try {
-    const { title, transcript } = await transcribe({
-      signal: controller.signal,
-      blob: entry.audio, mimeType: entry.mimeType, apiKey: settings.geminiKey, model, vocabulary: settings.vocabulary,
-      cachedFile: entry.geminiFile,
-      onFileUploaded: (geminiFile) => db.updateEntry(entry.id, { geminiFile }),
-      onProgress: (p) => setProgress(entry.id, { ...p, duration: entry.duration }),
-    });
+    // Racing against the abort means Cancel always frees the queue, even if a step inside hangs.
+    const { title, transcript } = await Promise.race([
+      transcribe({
+        signal: controller.signal,
+        blob: claimed.audio, mimeType: claimed.mimeType, apiKey: settings.geminiKey, model, vocabulary: settings.vocabulary,
+        cachedFile: claimed.geminiFile,
+        onFileUploaded: (geminiFile) => db.updateEntry(entry.id, { geminiFile }),
+        onProgress: (p) => { if (running?.controller === controller) setProgress(entry.id, { ...p, duration: claimed.duration }); },
+      }),
+      new Promise((_, reject) => controller.signal.addEventListener('abort', () => reject(cancelled()), { once: true })),
+    ]);
     patch = (e) => ({
       status: 'done', title, transcript, error: null, attempts: 0, retryAt: null, modelOverride: null,
       model, transcribedAt: Date.now(), rev: (e.rev ?? 0) + 1,
     });
   } catch (err) {
-    interrupted = !err.cancelled && hiddenCount !== hiddenBefore;
-    const attempts = (entry.attempts ?? 0) + (interrupted ? 0 : 1);
+    interrupted = !err.cancelled && !err.unreadable && hiddenCount !== hiddenBefore;
+    const attempts = (claimed.attempts ?? 0) + (interrupted ? 0 : 1);
     if (err.cancelled) {
       patch = stoppedPatch;
+    } else if (err.unreadable) {
+      patch = { status: 'error', audioLost: true, error: err.message, retryAt: null };
     } else if (interrupted) {
       patch = { status: 'pending', error: 'Paused while the app was in the background', retryAt: null };
     } else if (err.transient && attempts < AUTO_RETRIES) {
@@ -307,41 +394,49 @@ async function runTranscription(entry) {
     } else {
       patch = { status: 'error', attempts, error: err.message, retryAt: null };
     }
+  } finally {
+    if (running?.controller === controller) running = null;
+    progress.delete(entry.id);
+    $('#working-notice').hidden = true;
   }
-  running = null;
-  progress.delete(entry.id);
-  $('#working-notice').hidden = true;
-  const updated = await db.updateEntry(entry.id, patch);
+  const updated = await db.updateEntry(entry.id, (e) => (
+    e.runId === runId && e.status === 'transcribing' ? { ...(typeof patch === 'function' ? patch(e) : patch), runId: null } : {}
+  ));
   await refresh(entry.id);
   return { entry: updated, interrupted };
 }
 
 async function runSync(cfg, entry) {
   try {
-    await github.syncEntry(cfg, entry, (patch) => db.updateEntry(entry.id, patch));
+    await github.syncEntry(cfg, entry, (patch) => db.updateEntry(entry.id, { ...patch, syncAttempts: 0, syncRetryAt: null }));
   } catch (err) {
-    await db.updateEntry(entry.id, { syncError: err.message });
+    const syncAttempts = (entry.syncAttempts ?? 0) + 1;
+    await db.updateEntry(entry.id, {
+      syncError: err.message,
+      syncAttempts,
+      ...(err.unreadable && { audioLost: true }),
+      syncRetryAt: Date.now() + BACKOFF_MS[Math.min(syncAttempts, BACKOFF_MS.length) - 1],
+    });
   }
   await refresh(entry.id);
 }
 
 // A cancelled note keeps its earlier text if it had some, otherwise it waits until you ask again.
 const stoppedPatch = (e) => ({
-  status: e.transcript ? 'done' : 'stopped', error: null, attempts: 0, retryAt: null, modelOverride: null,
+  status: e.transcript ? 'done' : 'stopped', error: null, attempts: 0, retryAt: null, modelOverride: null, runId: null,
 });
 
 async function cancelEntry(id) {
-  if (running?.id === id) {
-    running.controller.abort();
-    return;
-  }
-  await db.updateEntry(id, (e) => (e.status === 'pending' ? stoppedPatch(e) : {}));
+  if (running?.id === id) running.controller.abort();
+  // Settle it here too, so Cancel works even for a note whose run was lost (e.g. the app was closed).
+  await db.updateEntry(id, (e) => (e.status === 'pending' || e.status === 'transcribing' ? stoppedPatch(e) : {}));
   await refresh(id);
 }
 
 async function retryEntry(id) {
   await db.updateEntry(id, (e) => ({
-    status: e.status === 'done' ? 'done' : 'pending', attempts: 0, retryAt: null, error: null, syncError: null,
+    status: e.status === 'done' ? 'done' : 'pending', attempts: 0, retryAt: null, error: null, runId: null,
+    syncError: null, syncAttempts: 0, syncRetryAt: null,
   }));
   await refresh(id);
   processQueue();
@@ -419,6 +514,7 @@ function paintProgress() {
 
 function statusText(e) {
   if (e.status === 'transcribing') return 'Getting the audio ready…';
+  if (e.audioLost) return 'The audio for this note can’t be read on this device any more. Choose the recording again to bring it back.';
   if (e.status === 'error') return `Couldn’t write this one out: ${e.error}`;
   if (e.status === 'stopped') return 'Not written out.';
   if (e.status === 'pending') {
@@ -435,6 +531,7 @@ const cancelButton = (id) => `<button class="ghost small" data-cancel="${id}" ar
 function statusHtml(e) {
   if (e.status === 'transcribing') return progressHtml(progress.get(e.id) ?? { stage: 'preparing' }) + cancelButton(e.id);
   const text = `<span class="status-text">${escapeHtml(statusText(e))}</span>`;
+  if (e.audioLost) return `${text}<span class="status-actions"><button class="ghost small" data-replace="${e.id}">Choose the recording</button></span>`;
   const retry = { error: 'Try again', stopped: 'Transcribe' }[e.status]
     ?? (e.status === 'pending' && e.retryAt > Date.now() ? 'Try now' : '');
   const buttons = (retry ? `<button class="ghost small" data-retry="${e.id}">${retry}</button>` : '')
@@ -532,9 +629,10 @@ function fillDetail(e) {
   text.readOnly = transcribing;
 
   const statusEl = $('#detail-status');
-  statusEl.innerHTML = e.status === 'done' ? '' : statusHtml(e);
-  statusEl.hidden = e.status === 'done';
-  statusEl.classList.toggle('error', e.status === 'error');
+  const quiet = e.status === 'done' && !e.audioLost;
+  statusEl.innerHTML = quiet ? '' : statusHtml(e);
+  statusEl.hidden = quiet;
+  statusEl.classList.toggle('error', e.status === 'error' || Boolean(e.audioLost));
   $('#retranscribe').disabled = transcribing;
 
   const cfg = githubConfig();
@@ -617,6 +715,7 @@ async function showDetail(id) {
   $('#detail-status').addEventListener('click', (ev) => {
     if (ev.target.closest('[data-retry]')) retryEntry(id);
     if (ev.target.closest('[data-cancel]')) cancelEntry(id);
+    if (ev.target.closest('[data-replace]')) chooseReplacement(id);
   });
 
   $('#delete').addEventListener('click', async () => {
@@ -663,6 +762,7 @@ function closeDetail() {
 }
 
 function wirePlayer(audio, duration) {
+  const player = $('#player');
   const play = $('#play');
   const seek = $('#seek');
   const time = $('#time');
@@ -672,8 +772,8 @@ function wirePlayer(audio, duration) {
   const show = (t) => { time.textContent = `${fmtDuration(t)} / ${fmtDuration(total())}`; };
 
   play.addEventListener('click', () => (audio.paused ? audio.play() : audio.pause()));
-  audio.addEventListener('play', () => { $('#player').classList.add('playing'); play.setAttribute('aria-label', 'Pause'); });
-  audio.addEventListener('pause', () => { $('#player').classList.remove('playing'); play.setAttribute('aria-label', 'Play'); });
+  audio.addEventListener('play', () => { player.classList.add('playing'); play.setAttribute('aria-label', 'Pause'); });
+  audio.addEventListener('pause', () => { player.classList.remove('playing'); play.setAttribute('aria-label', 'Play'); });
   audio.addEventListener('ended', () => { seek.value = 0; show(0); });
   audio.addEventListener('timeupdate', () => {
     if (dragging) return;
@@ -713,6 +813,8 @@ $('#entries').addEventListener('click', (ev) => {
   if (retry) { retryEntry(retry.dataset.retry); return; }
   const cancel = ev.target.closest('[data-cancel]');
   if (cancel) { cancelEntry(cancel.dataset.cancel); return; }
+  const replace = ev.target.closest('[data-replace]');
+  if (replace) { chooseReplacement(replace.dataset.replace); return; }
   const link = ev.target.closest('a.entry-link');
   if (!link) return;
   ev.preventDefault();
@@ -798,7 +900,7 @@ async function start() {
 
   // An entry left "transcribing" means the app was closed mid-request.
   for (const e of await db.allEntries()) {
-    if (e.status === 'transcribing') await db.updateEntry(e.id, { status: 'pending' });
+    if (e.status === 'transcribing') await db.updateEntry(e.id, { status: 'pending', runId: null });
   }
   route();
   processQueue();
@@ -807,7 +909,7 @@ async function start() {
     // When an update has been installed, reload into it, unless you're mid-recording or editing.
     const hadController = Boolean(navigator.serviceWorker.controller);
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (hadController && recState === 'idle' && !current && !working) location.reload();
+      if (hadController && recState === 'idle' && !current && !transcriber.busy && !backup.busy) location.reload();
     });
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }

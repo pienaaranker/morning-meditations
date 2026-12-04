@@ -1,7 +1,10 @@
 // Optional backup: each entry becomes a Markdown file plus its audio in a private GitHub repo.
 //   journal/2026/12/2026-12-04-071203.md
 //   journal/2026/12/2026-12-04-071203.webm
-import { audioExt, blobToBase64, fileStem, fmtDuration, isoLocal, timeLabel, longDate } from './util.js';
+import { audioExt, blobToBase64, fileStem, fmtDuration, isoLocal, isReadable, timeLabel, longDate, UnreadableAudioError } from './util.js';
+
+// Nothing should hold up the backup queue forever, however slow the connection.
+const REQUEST_LIMIT_MS = 10 * 60 * 1000;
 
 const API = 'https://api.github.com';
 
@@ -11,6 +14,7 @@ class GitHubError extends Error {
 
 async function gh(token, url, init = {}) {
   const res = await fetch(url, {
+    signal: AbortSignal.timeout(REQUEST_LIMIT_MS),
     ...init,
     headers: {
       Accept: 'application/vnd.github+json',
@@ -89,6 +93,7 @@ export async function syncEntry(cfg, entry, save) {
   let remote = { ...entry.remote, dir };
 
   if (!remote.audioSha) {
+    if (!(await isReadable(entry.audio))) throw new UnreadableAudioError();
     const res = await putFile(cfg, `${dir}/${audioName}`, await blobToBase64(entry.audio), `Voice note, ${label}`);
     remote = { ...remote, audioPath: `${dir}/${audioName}`, audioSha: res.content.sha };
     await save({ remote, syncError: null });

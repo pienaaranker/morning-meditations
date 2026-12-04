@@ -100,6 +100,15 @@ export async function readFiles(files) {
       results.push({ name: file.name, size: file.size, error: 'Not an audio format Gemini can read' });
       continue;
     }
+    // Copy the bytes now. Safari can lose access to a picked file later, so a stored
+    // reference to it would stop working.
+    let bytes;
+    try {
+      bytes = await file.arrayBuffer();
+    } catch {
+      results.push({ name: file.name, size: file.size, error: 'Couldn’t read this file' });
+      continue;
+    }
     const info = mimeType === 'audio/mp4' ? await mp4Info(file) : {};
     const fromName = dateFromName(file.name);
     const createdAt = info.createdAt ?? fromName ?? file.lastModified ?? Date.now();
@@ -107,7 +116,7 @@ export async function readFiles(files) {
       name: file.name,
       size: file.size,
       mimeType,
-      blob: new Blob([file], { type: mimeType }),
+      blob: new Blob([bytes], { type: mimeType }),
       createdAt,
       dateSource: info.createdAt ? 'recording' : fromName ? 'name' : 'file',
       duration: info.duration || await mediaDuration(file),

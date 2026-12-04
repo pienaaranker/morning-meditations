@@ -1,4 +1,4 @@
-import { blobToBase64 } from './util.js';
+import { blobToBase64, isReadable, UnreadableAudioError } from './util.js';
 
 const API = 'https://generativelanguage.googleapis.com';
 
@@ -226,6 +226,8 @@ export async function transcribe({ blob, mimeType, apiKey, model, vocabulary, ca
     : PROMPT;
 
   onProgress({ stage: 'preparing' });
+  if (!(await isReadable(blob))) throw new UnreadableAudioError();
+  checkCancelled(signal);
   let audio;
   let reused = false;
   if (blob.size > INLINE_LIMIT) {

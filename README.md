@@ -107,6 +107,10 @@ After changing any app file, bump `CACHE` in `sw.js` so installed copies pick it
   in a note lets you pick a different model.
 - **Cancel** stops a note that's being written out, or one still waiting its turn. A note that
   already had text keeps it; otherwise it shows **Transcribe** for when you want it.
+- If a note's audio can no longer be read on the phone, the note says so and offers
+  **Choose the recording**. Importing the same file again does the same. Either way the note
+  keeps its date and any text.
+- Transcription and GitHub backup run separately, so a slow backup never holds up a transcript.
 - The screen stays on while notes are being written out. If the phone still sends the app to
   the background, that try is not counted as a failure and picks up when you return.
   (Keeping the screen on from a home-screen app needs iOS 18.4 or later.)

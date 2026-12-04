@@ -70,11 +70,42 @@ export function toLocalInput(ts) {
   return `${dayKey(ts)}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+/** The audio stored for a note can't be read any more, e.g. Safari lost access to the picked file. */
+export class UnreadableAudioError extends Error {
+  constructor() {
+    super('The audio for this note can’t be read on this device any more. Import the recording again to replace it.');
+    this.unreadable = true;
+  }
+}
+
+// Safari can hang rather than fail on a blob it lost access to, so every read has a time limit.
+const readLimit = (blob) => 30_000 + (blob.size / 1048576) * 3_000;
+
 export function blobToBase64(blob) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(',') + 1));
-    reader.onerror = () => reject(reader.error);
+    const timer = setTimeout(() => { reader.abort(); reject(new UnreadableAudioError()); }, readLimit(blob));
+    reader.onload = () => {
+      clearTimeout(timer);
+      resolve(reader.result.slice(reader.result.indexOf(',') + 1));
+    };
+    reader.onerror = () => { clearTimeout(timer); reject(new UnreadableAudioError()); };
     reader.readAsDataURL(blob);
   });
+}
+
+/** Quick check that a stored blob can still be read: its first and last bytes. */
+export async function isReadable(blob) {
+  if (!blob?.size) return false;
+  const read = (b) => Promise.race([
+    b.arrayBuffer(),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 10_000)),
+  ]);
+  try {
+    await read(blob.slice(0, 65536));
+    await read(blob.slice(Math.max(0, blob.size - 65536)));
+    return true;
+  } catch {
+    return false;
+  }
 }
