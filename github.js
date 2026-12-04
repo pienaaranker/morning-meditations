@@ -70,7 +70,13 @@ audio: ${audioName}
 ${entry.transcript || ''}
 
 [Listen](./${encodeURIComponent(audioName)})
-`;
+${entry.coherent?.text ? `
+---
+
+## Coherent
+
+${entry.coherent.text.replace(/^(#+) /gm, '#$1 ')}
+` : ''}`;
 }
 
 export async function testConnection(cfg) {

@@ -109,3 +109,25 @@ export async function isReadable(blob) {
     return false;
   }
 }
+
+/** Renders the small Markdown subset Gemini is asked for: ## headings, paragraphs, - bullets, **bold**. */
+export function renderMarkdown(md = '') {
+  const inline = (t) => escapeHtml(t).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+  const out = [];
+  let para = [];
+  let list = [];
+  const flushPara = () => { if (para.length) out.push(`<p>${inline(para.join(' '))}</p>`); para = []; };
+  const flushList = () => { if (list.length) out.push(`<ul>${list.map((i) => `<li>${inline(i)}</li>`).join('')}</ul>`); list = []; };
+  for (const raw of md.split('\n')) {
+    const line = raw.trim();
+    const heading = line.match(/^#{1,6}\s+(.*)$/);
+    const bullet = line.match(/^[-*•]\s+(.*)$/);
+    if (!line) { flushPara(); flushList(); }
+    else if (heading) { flushPara(); flushList(); out.push(`<h3>${inline(heading[1])}</h3>`); }
+    else if (bullet) { flushPara(); list.push(bullet[1]); }
+    else { flushList(); para.push(line); }
+  }
+  flushPara();
+  flushList();
+  return out.join('');
+}

@@ -26,6 +26,19 @@ Write the transcript as plain text, with no heading, labels or formatting.
 On the very last line, give the entry a short, gentle title of at most six words, in whichever language the note mostly uses, like this:
 TITLE: <the title>`;
 
+const DISTIL_PROMPT = `Below is the word-for-word transcript of a personal morning journal voice note. The speaker is South African and thinks out loud, moving between Afrikaans and English. They ramble, repeat themselves, lose the thread and circle back.
+
+Write what they are trying to say, in clear, natural English. This is the essence of the note, not a transcript.
+- Begin with one short paragraph that starts with "**In short:**" and captures the heart of it in two or three sentences.
+- Then set out their thoughts in a sensible order, grouped under short headings that start with "## ".
+- Write in the first person, as the speaker ("I…"), in a warm, plain voice that sounds like them.
+- Keep every distinct thought, feeling, worry, decision and question. Leave out repetition, filler and false starts.
+- Translate Afrikaans into English. Keep names of people and places as they said them.
+- Don't add advice, interpretation or anything they didn't say.
+- If they mention things they mean to do, end with a "## Intentions" section listing them as "- " bullets. Leave it out if there are none.
+
+Use only "## " headings, paragraphs, "- " bullets and occasional **bold**. Don't add a title.`;
+
 export class TranscriptionError extends Error {
   constructor(message, { transient = false, retryAfter, cancelled = false } = {}) {
     super(message);
@@ -152,11 +165,12 @@ function parseReply(text) {
 // Models that turned down a thinking level, so later notes don't ask twice.
 const noThinking = new Set();
 
-async function generate({ apiKey, model, parts, onProgress, signal, thinking = !noThinking.has(model) }) {
+/** Streams a reply from Gemini. Resolves to { text, finish }; `onProgress` sees the text as it grows. */
+async function streamText({ apiKey, model, parts, onProgress = () => {}, signal, thinkingLevel }) {
+  const thinking = Boolean(thinkingLevel) && !noThinking.has(model);
   const body = JSON.stringify({
     contents: [{ role: 'user', parts }],
-    // Transcribing needs little reasoning, and thinking slows long notes down a lot.
-    ...(thinking && { generationConfig: { thinkingConfig: { thinkingLevel: 'low' } } }),
+    ...(thinking && { generationConfig: { thinkingConfig: { thinkingLevel } } }),
   });
 
   // Small requests go up in a blink, so skip straight to waiting on Gemini.
@@ -188,7 +202,7 @@ async function generate({ apiKey, model, parts, onProgress, signal, thinking = !
     onUpload: (loaded, total) => onProgress(loaded >= total ? { stage: 'listening' } : { stage: 'upload', loaded, total }),
     onText: (raw) => {
       consume(raw);
-      if (text) onProgress({ stage: 'writing', text: liveText(text) });
+      if (text) onProgress({ stage: 'writing', text });
     },
     signal,
   });
@@ -198,7 +212,7 @@ async function generate({ apiKey, model, parts, onProgress, signal, thinking = !
     // Not every model accepts a thinking level; ask again without one.
     if (thinking && xhr.status === 400 && /think/i.test(err.message)) {
       noThinking.add(model);
-      return generate({ apiKey, model, parts, onProgress, signal, thinking: false });
+      return streamText({ apiKey, model, parts, onProgress, signal });
     }
     throw err;
   }
@@ -209,9 +223,7 @@ async function generate({ apiKey, model, parts, onProgress, signal, thinking = !
       transient: !finish || finish === 'STOP' || finish === 'OTHER',
     });
   }
-  const reply = parseReply(text);
-  if (finish === 'MAX_TOKENS') reply.transcript += '\n\n[The transcript was cut short here.]';
-  return reply;
+  return { text, finish };
 }
 
 /**
@@ -244,7 +256,18 @@ export async function transcribe({ blob, mimeType, apiKey, model, vocabulary, ca
   checkCancelled(signal);
 
   try {
-    return await generate({ apiKey, model: model || DEFAULT_MODEL, parts: [audio, { text: prompt }], onProgress, signal });
+    const { text, finish } = await streamText({
+      apiKey,
+      model: model || DEFAULT_MODEL,
+      parts: [audio, { text: prompt }],
+      // Transcribing needs little reasoning, and thinking slows long notes down a lot.
+      thinkingLevel: 'low',
+      onProgress: (p) => onProgress(p.stage === 'writing' ? { ...p, text: liveText(p.text) } : p),
+      signal,
+    });
+    const reply = parseReply(text);
+    if (finish === 'MAX_TOKENS') reply.transcript += '\n\n[The transcript was cut short here.]';
+    return reply;
   } catch (err) {
     // A previously uploaded file may have expired or been removed; upload afresh next time.
     if (reused && !err.transient && !err.cancelled) {
@@ -253,4 +276,19 @@ export async function transcribe({ blob, mimeType, apiKey, model, vocabulary, ca
     }
     throw err;
   }
+}
+
+/**
+ * Turns a word-for-word transcript into a coherent English account of what was meant.
+ * `onText` receives the text as it is written. Aborting `signal` stops it.
+ */
+export async function distil({ transcript, apiKey, model, onText = () => {}, signal }) {
+  const { text, finish } = await streamText({
+    apiKey,
+    model: model || DEFAULT_MODEL,
+    parts: [{ text: `${DISTIL_PROMPT}\n\nTranscript:\n"""\n${transcript}\n"""` }],
+    onProgress: (p) => { if (p.stage === 'writing') onText(p.text); },
+    signal,
+  });
+  return finish === 'MAX_TOKENS' ? `${text.trim()}\n\n[This was cut short.]` : text.trim();
 }

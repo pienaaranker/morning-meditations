@@ -1,10 +1,10 @@
 import * as db from './db.js';
-import { transcribe, DEFAULT_MODEL, MODELS, TranscriptionError } from './gemini.js';
+import { distil, transcribe, DEFAULT_MODEL, MODELS, TranscriptionError } from './gemini.js';
 import * as github from './github.js';
 import { Recorder } from './recorder.js';
 import { keepAwake } from './wake.js';
 import { ACCEPT, readFiles } from './import.js';
-import { audioExt, dayKey, dayLabel, escapeHtml, fileStem, fmtClock, fmtDuration, isReadable, longDate, timeLabel, toLocalInput } from './util.js';
+import { audioExt, dayKey, dayLabel, escapeHtml, fileStem, fmtClock, fmtDuration, isReadable, longDate, renderMarkdown, timeLabel, toLocalInput } from './util.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 
@@ -582,6 +582,122 @@ async function renderList() {
   $('#failed-count').textContent = `${failed} notes didn’t finish.`;
 }
 
+// ---------------------------------------------------------------- coherent view
+
+// Coherent versions being written right now, by note id: { controller, text, error }.
+const distilJobs = new Map();
+
+const canDistil = (e) => e.status === 'done' && Boolean(e.transcript?.trim()) && Boolean(settings.geminiKey) && !distilJobs.get(e.id)?.controller;
+const wordCount = (t) => (t.trim() ? t.trim().split(/\s+/).length : 0);
+
+function setView(view) {
+  if (!current) return;
+  current.view = view;
+  for (const tab of document.querySelectorAll('.segmented [data-view]')) {
+    const on = tab.dataset.view === view;
+    tab.setAttribute('aria-selected', String(on));
+    tab.tabIndex = on ? 0 : -1;
+  }
+  $('#transcript').hidden = view !== 'verbatim';
+  $('#coherent').hidden = view !== 'coherent';
+  refresh(current.id);
+  if (view === 'coherent') ensureCoherent(current.id);
+}
+
+/** Writes the coherent version the first time it's looked at. */
+async function ensureCoherent(id) {
+  if (current?.saveTimer) await saveEdits();
+  const e = await db.getEntry(id);
+  if (e && !e.coherent && !distilJobs.has(id) && canDistil(e)) startDistil(e);
+  else paintCoherent(e);
+}
+
+async function startDistil(entry) {
+  const job = { controller: new AbortController(), text: '', error: null };
+  distilJobs.set(entry.id, job);
+  paintCoherent(entry);
+  const release = keepAwake();
+  const model = settings.model;
+  try {
+    const text = await Promise.race([
+      distil({
+        transcript: entry.transcript, apiKey: settings.geminiKey, model, signal: job.controller.signal,
+        onText: (t) => { job.text = t; paintCoherentText(entry.id); },
+      }),
+      new Promise((_, reject) => job.controller.signal.addEventListener('abort', () => reject(cancelled()), { once: true })),
+    ]);
+    await db.updateEntry(entry.id, (e) => ({
+      coherent: { text, basedOn: entry.transcript, model, createdAt: Date.now() },
+      rev: (e.rev ?? 0) + 1, // so the backup picks it up
+    }));
+    distilJobs.delete(entry.id);
+    processQueue();
+  } catch (err) {
+    if (err.cancelled) distilJobs.delete(entry.id);
+    else Object.assign(job, { controller: null, error: err.message });
+  } finally {
+    release();
+  }
+  if (current?.id === entry.id) paintCoherent(await db.getEntry(entry.id));
+}
+
+const quietNote = (text) => `<p class="coherent-note">${escapeHtml(text)}</p>`;
+
+function paintCoherent(e) {
+  const el = $('#coherent');
+  if (!el || !e || current?.id !== e.id) return;
+  const job = distilJobs.get(e.id);
+  const redo = (label) => `<button class="link" data-distil>${label}</button>`;
+
+  if (e.status !== 'done') {
+    el.innerHTML = quietNote('Once the word-for-word text is ready, a coherent version can be written from it.');
+  } else if (!e.transcript?.trim()) {
+    el.innerHTML = quietNote('There’s no word-for-word text to work from yet.');
+  } else if (job?.controller) {
+    el.innerHTML = `
+      <div class="detail-status">
+        <span class="progress ${job.text ? 'writing' : 'listening'}"><span style="width:${job.text ? 100 : 0}%"></span></span>
+        <span class="progress-label">${job.text ? `Writing it out · ${wordCount(job.text)} words` : 'Reading what you said…'}</span>
+        <button class="ghost small" data-distil-cancel>Cancel</button>
+      </div>
+      <div class="coherent-body">${renderMarkdown(job.text)}</div>`;
+  } else if (job?.error) {
+    el.innerHTML = `
+      <div class="detail-status error">
+        <span class="status-text">Couldn’t write the coherent version: ${escapeHtml(job.error)}</span>
+        <span class="status-actions"><button class="ghost small" data-distil>Try again</button></span>
+      </div>
+      ${e.coherent ? `<div class="coherent-body">${renderMarkdown(e.coherent.text)}</div>` : ''}`;
+  } else if (!e.coherent) {
+    el.innerHTML = settings.geminiKey
+      ? `${quietNote('A clear English version of what you were saying, written from the word-for-word text.')}<button class="primary" data-distil>Write it</button>`
+      : quietNote('Add your Gemini key in settings to write a coherent version.');
+  } else {
+    const stale = e.coherent.basedOn !== e.transcript;
+    el.innerHTML = `
+      ${stale ? `<p class="notice small">The word-for-word text has changed since this was written. ${redo('Update it')}</p>` : ''}
+      <div class="coherent-body">${renderMarkdown(e.coherent.text)}</div>
+      <p class="help">Written in English by ${escapeHtml(modelLabel(e.coherent.model))} from the word-for-word text. ${redo('Write it again')}</p>`;
+  }
+}
+
+// Streams new words in without touching the Cancel button.
+let coherentFrame;
+function paintCoherentText(id) {
+  if (coherentFrame) return;
+  coherentFrame = requestAnimationFrame(() => {
+    coherentFrame = null;
+    const job = distilJobs.get(id);
+    if (!job || current?.id !== id || current.view !== 'coherent') return;
+    const body = $('#coherent .coherent-body');
+    if (!body) return;
+    body.innerHTML = renderMarkdown(job.text);
+    $('#coherent .progress').className = 'progress writing';
+    $('#coherent .progress > span').style.width = '100%';
+    $('#coherent .progress-label').textContent = `Writing it out · ${wordCount(job.text)} words`;
+  });
+}
+
 // ---------------------------------------------------------------- entry detail
 
 let current = null; // { id, url, audio, saveTimer }
@@ -595,6 +711,11 @@ function detailHtml(e) {
       <p class="detail-date">${escapeHtml(longDate(e.createdAt))} · ${timeLabel(e.createdAt)}</p>
     </header>
 
+    <div class="segmented" role="tablist" aria-label="How to show this note">
+      <button role="tab" id="tab-verbatim" data-view="verbatim" aria-controls="transcript" aria-selected="true">Word for word</button>
+      <button role="tab" id="tab-coherent" data-view="coherent" aria-controls="coherent" aria-selected="false" tabindex="-1">Coherent</button>
+    </div>
+
     <input class="title-input" id="title" value="${escapeHtml(e.title)}" placeholder="Untitled" aria-label="Title" autocomplete="off">
 
     <div class="player" id="player">
@@ -607,7 +728,8 @@ function detailHtml(e) {
     </div>
 
     <div class="detail-status" id="detail-status"></div>
-    <textarea class="transcript" id="transcript" placeholder="The words will appear here." aria-label="Transcript"></textarea>
+    <textarea class="transcript" id="transcript" placeholder="The words will appear here." aria-labelledby="tab-verbatim"></textarea>
+    <section class="coherent" id="coherent" role="tabpanel" aria-labelledby="tab-coherent" hidden></section>
 
     <footer class="detail-actions">
       <button class="ghost" id="retranscribe">Transcribe again…</button>
@@ -631,7 +753,8 @@ function fillDetail(e) {
   const statusEl = $('#detail-status');
   const quiet = e.status === 'done' && !e.audioLost;
   statusEl.innerHTML = quiet ? '' : statusHtml(e);
-  statusEl.hidden = quiet;
+  statusEl.hidden = quiet || current?.view === 'coherent';
+  if (current?.view === 'coherent') paintCoherent(e);
   statusEl.classList.toggle('error', e.status === 'error' || Boolean(e.audioLost));
   $('#retranscribe').disabled = transcribing;
 
@@ -645,7 +768,6 @@ function fillDetail(e) {
 
 const modelLabel = (id) => MODELS.find((m) => m.id === id)?.label ?? id;
 
-/** Asks which model to use for another go at a note. Resolves to a model id, or null. */
 /** Fills a <select> with the models, keeping a model chosen earlier even if it's no longer listed. */
 function fillModelSelect(select, selected) {
   const ids = [...new Set([...MODELS.map((m) => m.id), selected].filter(Boolean))];
@@ -656,6 +778,7 @@ function fillModelSelect(select, selected) {
   select.value = selected;
 }
 
+/** Asks which model to use for another go at a note. Resolves to a model id, or null. */
 function chooseModel(entry) {
   const dlg = $('#redo');
   const select = $('#redo-model');
@@ -683,7 +806,7 @@ async function showDetail(id) {
 
   const url = URL.createObjectURL(e.audio);
   const audio = new Audio(url);
-  current = { id, url, audio, saveTimer: null };
+  current = { id, url, audio, saveTimer: null, view: 'verbatim' };
   fillDetail(e);
   wirePlayer(audio, e.duration);
 
@@ -692,6 +815,25 @@ async function showDetail(id) {
   download.download = `${fileStem(e.createdAt)}.${audioExt(e.mimeType)}`;
 
   $('#back').addEventListener('click', () => (history.state?.fromHome ? history.back() : location.assign('#/')));
+
+  const tabs = [...document.querySelectorAll('.segmented [data-view]')];
+  for (const tab of tabs) {
+    tab.addEventListener('click', () => setView(tab.dataset.view));
+    tab.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
+      const next = tabs[(tabs.indexOf(tab) + (ev.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length];
+      next.focus();
+      setView(next.dataset.view);
+    });
+  }
+  $('#coherent').addEventListener('click', async (ev) => {
+    if (ev.target.closest('[data-distil-cancel]')) distilJobs.get(id)?.controller.abort();
+    if (ev.target.closest('[data-distil]')) {
+      if (current?.saveTimer) await saveEdits();
+      const entry = await db.getEntry(id);
+      if (entry && canDistil(entry)) startDistil(entry);
+    }
+  });
 
   const scheduleSave = () => {
     clearTimeout(current.saveTimer);

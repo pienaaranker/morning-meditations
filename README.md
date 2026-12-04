@@ -99,6 +99,14 @@ python3 -m http.server 8000   # then open http://localhost:8000
 To change the transcription style (e.g. keep "uhm", or add a summary), edit `PROMPT` in `gemini.js`.
 After changing any app file, bump `CACHE` in `sw.js` so installed copies pick it up.
 
+## Word for word, or coherent
+Each note opens on the **word-for-word** transcript, which you can edit. The **Coherent** tab at
+the top writes out, in plain English, what you were getting at: a short *In short* summary, your
+thoughts grouped under headings, and any intentions you mentioned. It's written from the
+word-for-word text the first time you open the tab, then kept. If you edit the word-for-word
+text afterwards, it offers to update. The coherent version is also saved to GitHub, below the
+transcript in the same Markdown file.
+
 ## When transcription fails
 - Progress shows on each note: sending the audio (with %), Gemini listening, then the words
   arriving live as they're written.
