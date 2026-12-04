@@ -4,7 +4,7 @@ import * as github from './github.js';
 import { Recorder } from './recorder.js';
 import { keepAwake } from './wake.js';
 import { ACCEPT, readFiles } from './import.js';
-import { audioExt, dayKey, dayLabel, escapeHtml, fileStem, fmtClock, fmtDuration, isReadable, longDate, renderMarkdown, timeLabel, toLocalInput } from './util.js';
+import { audioExt, dayKey, dayLabel, escapeHtml, fileStem, fmtClock, fmtDuration, isReadable, longDate, renderMarkdown, shortDate, timeLabel, toLocalInput } from './util.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 
@@ -708,7 +708,7 @@ function detailHtml(e) {
       <button class="icon-btn" id="back" aria-label="Back to journal">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>
       </button>
-      <p class="detail-date">${escapeHtml(longDate(e.createdAt))} · ${timeLabel(e.createdAt)}</p>
+      <p class="detail-date">${escapeHtml(shortDate(e.createdAt))} · ${timeLabel(e.createdAt)}</p>
     </header>
 
     <div class="segmented" role="tablist" aria-label="How to show this note">
@@ -963,6 +963,11 @@ $('#entries').addEventListener('click', (ev) => {
   history.pushState({ fromHome: true }, '', link.getAttribute('href'));
   route();
 });
+
+// A hairline under the sticky header once the note scrolls beneath it.
+window.addEventListener('scroll', () => {
+  $('.detail-top')?.classList.toggle('scrolled', window.scrollY > 4);
+}, { passive: true });
 
 window.addEventListener('hashchange', route);
 window.addEventListener('popstate', route);
