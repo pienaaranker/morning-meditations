@@ -27,14 +27,25 @@ On the very last line, give the entry a short, gentle title of at most six words
 TITLE: <the title>`;
 
 export class TranscriptionError extends Error {
-  constructor(message, { transient = false, retryAfter } = {}) {
+  constructor(message, { transient = false, retryAfter, cancelled = false } = {}) {
     super(message);
     this.transient = transient;
     this.retryAfter = retryAfter;
+    this.cancelled = cancelled;
   }
 }
 
 const connectionLost = () => new TranscriptionError('The connection was lost', { transient: true });
+const cancelledError = () => new TranscriptionError('Cancelled', { cancelled: true });
+
+function checkCancelled(signal) {
+  if (signal?.aborted) throw cancelledError();
+}
+
+/** fetch that reports a lost connection or a cancel in this module's terms. */
+function send(url, init, signal) {
+  return fetch(url, { ...init, signal }).catch(() => { throw signal?.aborted ? cancelledError() : connectionLost(); });
+}
 
 // Gemini documents audio/m4a rather than audio/mp4, which is what Safari and Voice Memos produce.
 function geminiMime(mimeType = '') {
@@ -43,8 +54,9 @@ function geminiMime(mimeType = '') {
 }
 
 /** XMLHttpRequest rather than fetch, because it reports upload progress. */
-function request({ url, headers = {}, body, onUpload, onText }) {
+function request({ url, headers = {}, body, onUpload, onText, signal }) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(cancelledError()); return; }
     const xhr = new XMLHttpRequest();
     let stall;
     const poke = () => {
@@ -58,9 +70,16 @@ function request({ url, headers = {}, body, onUpload, onText }) {
     for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v);
     xhr.upload.onprogress = (e) => { poke(); onUpload?.(e.loaded, e.total); };
     xhr.upload.onload = () => onUpload?.(1, 1);
+    // Browsers skip upload events for quick uploads; response headers mean the upload is done too.
+    xhr.onreadystatechange = () => { if (xhr.readyState === XMLHttpRequest.HEADERS_RECEIVED) onUpload?.(1, 1); };
     xhr.onprogress = () => { poke(); onText?.(xhr.responseText); };
     xhr.onload = () => { clearTimeout(stall); resolve(xhr); };
     xhr.onerror = () => { clearTimeout(stall); reject(connectionLost()); };
+    signal?.addEventListener('abort', () => {
+      clearTimeout(stall);
+      xhr.abort();
+      reject(cancelledError());
+    }, { once: true });
     poke();
     xhr.send(body);
   });
@@ -77,9 +96,9 @@ function errorFrom(status, text) {
   });
 }
 
-async function uploadFile(blob, mimeType, apiKey, onProgress) {
+async function uploadFile(blob, mimeType, apiKey, onProgress, signal) {
   onProgress({ stage: 'upload', loaded: 0, total: blob.size });
-  const start = await fetch(`${API}/upload/v1beta/files`, {
+  const start = await send(`${API}/upload/v1beta/files`, {
     method: 'POST',
     headers: {
       'x-goog-api-key': apiKey,
@@ -90,7 +109,7 @@ async function uploadFile(blob, mimeType, apiKey, onProgress) {
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({ file: { display_name: 'morning-note' } }),
-  }).catch(() => { throw connectionLost(); });
+  }, signal);
   const uploadUrl = start.headers.get('x-goog-upload-url');
   if (!start.ok) throw errorFrom(start.status, await start.text());
   if (!uploadUrl) throw new TranscriptionError('Gemini did not accept the audio upload');
@@ -100,6 +119,7 @@ async function uploadFile(blob, mimeType, apiKey, onProgress) {
     headers: { 'X-Goog-Upload-Offset': '0', 'X-Goog-Upload-Command': 'upload, finalize' },
     body: blob,
     onUpload: (loaded, total) => onProgress({ stage: 'upload', loaded, total }),
+    signal,
   });
   if (done.status !== 200) throw errorFrom(done.status, done.responseText);
   let file = JSON.parse(done.responseText).file;
@@ -107,7 +127,8 @@ async function uploadFile(blob, mimeType, apiKey, onProgress) {
   onProgress({ stage: 'listening' });
   for (let i = 0; file.state === 'PROCESSING' && i < 60; i++) {
     await new Promise((r) => setTimeout(r, 3000));
-    const res = await fetch(`${API}/v1beta/${file.name}`, { headers: { 'x-goog-api-key': apiKey } }).catch(() => { throw connectionLost(); });
+    checkCancelled(signal);
+    const res = await send(`${API}/v1beta/${file.name}`, { headers: { 'x-goog-api-key': apiKey } }, signal);
     if (!res.ok) throw errorFrom(res.status, await res.text());
     file = await res.json();
   }
@@ -131,12 +152,15 @@ function parseReply(text) {
 // Models that turned down a thinking level, so later notes don't ask twice.
 const noThinking = new Set();
 
-async function generate({ apiKey, model, parts, onProgress, thinking = !noThinking.has(model) }) {
+async function generate({ apiKey, model, parts, onProgress, signal, thinking = !noThinking.has(model) }) {
   const body = JSON.stringify({
     contents: [{ role: 'user', parts }],
     // Transcribing needs little reasoning, and thinking slows long notes down a lot.
     ...(thinking && { generationConfig: { thinkingConfig: { thinkingLevel: 'low' } } }),
   });
+
+  // Small requests go up in a blink, so skip straight to waiting on Gemini.
+  onProgress(body.length < 512 * 1024 ? { stage: 'listening' } : { stage: 'upload', loaded: 0, total: body.length });
 
   let text = '';
   let finish;
@@ -166,6 +190,7 @@ async function generate({ apiKey, model, parts, onProgress, thinking = !noThinki
       consume(raw);
       if (text) onProgress({ stage: 'writing', text: liveText(text) });
     },
+    signal,
   });
 
   if (xhr.status !== 200) {
@@ -173,7 +198,7 @@ async function generate({ apiKey, model, parts, onProgress, thinking = !noThinki
     // Not every model accepts a thinking level; ask again without one.
     if (thinking && xhr.status === 400 && /think/i.test(err.message)) {
       noThinking.add(model);
-      return generate({ apiKey, model, parts, onProgress, thinking: false });
+      return generate({ apiKey, model, parts, onProgress, signal, thinking: false });
     }
     throw err;
   }
@@ -192,8 +217,9 @@ async function generate({ apiKey, model, parts, onProgress, thinking = !noThinki
 /**
  * Transcribes a recording. `onProgress` receives { stage: 'preparing' | 'upload' | 'listening' | 'writing', ... }.
  * Large files are uploaded once and reused on retries via `cachedFile` / `onFileUploaded`.
+ * Aborting `signal` stops it, rejecting with an error whose `cancelled` is true.
  */
-export async function transcribe({ blob, mimeType, apiKey, model, vocabulary, cachedFile, onFileUploaded, onProgress = () => {} }) {
+export async function transcribe({ blob, mimeType, apiKey, model, vocabulary, cachedFile, onFileUploaded, onProgress = () => {}, signal }) {
   const mime = geminiMime(mimeType);
   const prompt = vocabulary?.trim()
     ? `${PROMPT}\n\nNames, places and words that may come up: ${vocabulary.trim()}`
@@ -206,19 +232,20 @@ export async function transcribe({ blob, mimeType, apiKey, model, vocabulary, ca
     let file = cachedFile?.expiresAt > Date.now() + 3600_000 ? cachedFile : null;
     reused = Boolean(file);
     if (!file) {
-      file = await uploadFile(blob, mime, apiKey, onProgress);
+      file = await uploadFile(blob, mime, apiKey, onProgress, signal);
       await onFileUploaded?.(file);
     }
     audio = { fileData: { mimeType: mime, fileUri: file.uri } };
   } else {
     audio = { inlineData: { mimeType: mime, data: await blobToBase64(blob) } };
   }
+  checkCancelled(signal);
 
   try {
-    return await generate({ apiKey, model: model || DEFAULT_MODEL, parts: [audio, { text: prompt }], onProgress });
+    return await generate({ apiKey, model: model || DEFAULT_MODEL, parts: [audio, { text: prompt }], onProgress, signal });
   } catch (err) {
     // A previously uploaded file may have expired or been removed; upload afresh next time.
-    if (reused && !err.transient) {
+    if (reused && !err.transient && !err.cancelled) {
       await onFileUploaded?.(null);
       err.transient = true;
     }

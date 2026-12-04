@@ -227,6 +227,7 @@ const BACKOFF_MS = [20_000, 60_000, 5 * 60_000, 15 * 60_000];
 let working = false;
 let runAgain = false;
 let retryTimer;
+let running = null; // { id, controller } for the note being written out right now
 // Counts trips to the background, to tell "the phone paused us" apart from real failures.
 let hiddenCount = 0;
 
@@ -271,6 +272,8 @@ async function scheduleRetry() {
 }
 
 async function runTranscription(entry) {
+  const controller = new AbortController();
+  running = { id: entry.id, controller };
   const model = entry.modelOverride || settings.model;
   await db.updateEntry(entry.id, { status: 'transcribing' });
   progress.set(entry.id, { stage: 'preparing', duration: entry.duration });
@@ -282,6 +285,7 @@ async function runTranscription(entry) {
   let interrupted = false;
   try {
     const { title, transcript } = await transcribe({
+      signal: controller.signal,
       blob: entry.audio, mimeType: entry.mimeType, apiKey: settings.geminiKey, model, vocabulary: settings.vocabulary,
       cachedFile: entry.geminiFile,
       onFileUploaded: (geminiFile) => db.updateEntry(entry.id, { geminiFile }),
@@ -292,9 +296,11 @@ async function runTranscription(entry) {
       model, transcribedAt: Date.now(), rev: (e.rev ?? 0) + 1,
     });
   } catch (err) {
-    interrupted = hiddenCount !== hiddenBefore;
+    interrupted = !err.cancelled && hiddenCount !== hiddenBefore;
     const attempts = (entry.attempts ?? 0) + (interrupted ? 0 : 1);
-    if (interrupted) {
+    if (err.cancelled) {
+      patch = stoppedPatch;
+    } else if (interrupted) {
       patch = { status: 'pending', error: 'Paused while the app was in the background', retryAt: null };
     } else if (err.transient && attempts < AUTO_RETRIES) {
       patch = { status: 'pending', attempts, error: err.message, retryAt: Date.now() + (err.retryAfter ?? BACKOFF_MS[attempts - 1]) };
@@ -302,6 +308,7 @@ async function runTranscription(entry) {
       patch = { status: 'error', attempts, error: err.message, retryAt: null };
     }
   }
+  running = null;
   progress.delete(entry.id);
   $('#working-notice').hidden = true;
   const updated = await db.updateEntry(entry.id, patch);
@@ -316,6 +323,20 @@ async function runSync(cfg, entry) {
     await db.updateEntry(entry.id, { syncError: err.message });
   }
   await refresh(entry.id);
+}
+
+// A cancelled note keeps its earlier text if it had some, otherwise it waits until you ask again.
+const stoppedPatch = (e) => ({
+  status: e.transcript ? 'done' : 'stopped', error: null, attempts: 0, retryAt: null, modelOverride: null,
+});
+
+async function cancelEntry(id) {
+  if (running?.id === id) {
+    running.controller.abort();
+    return;
+  }
+  await db.updateEntry(id, (e) => (e.status === 'pending' ? stoppedPatch(e) : {}));
+  await refresh(id);
 }
 
 async function retryEntry(id) {
@@ -367,13 +388,24 @@ function setProgress(id, p) {
   if (!progressFrame) progressFrame = requestAnimationFrame(paintProgress);
 }
 
+// Updates the bar and label in place, so the Cancel button next to them stays put under your finger.
+function updateProgress(container, p) {
+  const bar = container?.querySelector('.progress');
+  if (!bar) return;
+  const { pct, label } = progressInfo(p);
+  bar.className = `progress ${p.stage}`;
+  bar.setAttribute('aria-valuenow', Math.round(pct * 100));
+  bar.setAttribute('aria-label', label);
+  bar.firstElementChild.style.width = `${(pct * 100).toFixed(1)}%`;
+  container.querySelector('.progress-label').textContent = label;
+}
+
 function paintProgress() {
   progressFrame = null;
   for (const [id, p] of progress) {
-    const slot = document.querySelector(`.entry[data-id="${id}"] .entry-status`);
-    if (slot) slot.innerHTML = progressHtml(p);
+    updateProgress(document.querySelector(`.entry[data-id="${id}"] .entry-status`), p);
     if (current?.id === id) {
-      $('#detail-status').innerHTML = progressHtml(p);
+      updateProgress($('#detail-status'), p);
       if (p.stage === 'writing') {
         const text = $('#transcript');
         text.value = p.text;
@@ -388,6 +420,7 @@ function paintProgress() {
 function statusText(e) {
   if (e.status === 'transcribing') return 'Getting the audio ready…';
   if (e.status === 'error') return `Couldn’t write this one out: ${e.error}`;
+  if (e.status === 'stopped') return 'Not written out.';
   if (e.status === 'pending') {
     if (!settings.geminiKey) return 'Waiting for a Gemini key';
     if (!navigator.onLine) return 'Will be written out when you’re online';
@@ -397,11 +430,16 @@ function statusText(e) {
   return '';
 }
 
+const cancelButton = (id) => `<button class="ghost small" data-cancel="${id}" aria-label="Cancel transcription">Cancel</button>`;
+
 function statusHtml(e) {
-  if (e.status === 'transcribing') return progressHtml(progress.get(e.id) ?? { stage: 'preparing' });
+  if (e.status === 'transcribing') return progressHtml(progress.get(e.id) ?? { stage: 'preparing' }) + cancelButton(e.id);
   const text = `<span class="status-text">${escapeHtml(statusText(e))}</span>`;
-  const retry = e.status === 'error' ? 'Try again' : e.status === 'pending' && e.retryAt > Date.now() ? 'Try now' : '';
-  return retry ? `${text}<button class="ghost small retry" data-retry="${e.id}">${retry}</button>` : text;
+  const retry = { error: 'Try again', stopped: 'Transcribe' }[e.status]
+    ?? (e.status === 'pending' && e.retryAt > Date.now() ? 'Try now' : '');
+  const buttons = (retry ? `<button class="ghost small" data-retry="${e.id}">${retry}</button>` : '')
+    + (e.status === 'pending' && settings.geminiKey ? cancelButton(e.id) : '');
+  return buttons ? `${text}<span class="status-actions">${buttons}</span>` : text;
 }
 
 function syncBadge(e) {
@@ -578,6 +616,7 @@ async function showDetail(id) {
 
   $('#detail-status').addEventListener('click', (ev) => {
     if (ev.target.closest('[data-retry]')) retryEntry(id);
+    if (ev.target.closest('[data-cancel]')) cancelEntry(id);
   });
 
   $('#delete').addEventListener('click', async () => {
@@ -672,6 +711,8 @@ function route() {
 $('#entries').addEventListener('click', (ev) => {
   const retry = ev.target.closest('[data-retry]');
   if (retry) { retryEntry(retry.dataset.retry); return; }
+  const cancel = ev.target.closest('[data-cancel]');
+  if (cancel) { cancelEntry(cancel.dataset.cancel); return; }
   const link = ev.target.closest('a.entry-link');
   if (!link) return;
   ev.preventDefault();

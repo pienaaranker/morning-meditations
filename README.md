@@ -105,6 +105,8 @@ After changing any app file, bump `CACHE` in `sw.js` so installed copies pick it
 - Temporary problems (lost connection, Gemini overloaded, rate limits) are retried automatically
   after 20 s, 1 min, 5 min and 15 min. Anything else shows **Try again**, and *Transcribe again…*
   in a note lets you pick a different model.
+- **Cancel** stops a note that's being written out, or one still waiting its turn. A note that
+  already had text keeps it; otherwise it shows **Transcribe** for when you want it.
 - The screen stays on while notes are being written out. If the phone still sends the app to
   the background, that try is not counted as a failure and picks up when you return.
   (Keeping the screen on from a home-screen app needs iOS 18.4 or later.)
