@@ -510,15 +510,20 @@ function fillDetail(e) {
 const modelLabel = (id) => MODELS.find((m) => m.id === id)?.label ?? id;
 
 /** Asks which model to use for another go at a note. Resolves to a model id, or null. */
-function chooseModel(entry) {
-  const dlg = $('#redo');
-  const select = $('#redo-model');
-  const ids = [...new Set([settings.model, ...MODELS.map((m) => m.id)])];
+/** Fills a <select> with the models, keeping a model chosen earlier even if it's no longer listed. */
+function fillModelSelect(select, selected) {
+  const ids = [...new Set([...MODELS.map((m) => m.id), selected].filter(Boolean))];
   select.innerHTML = ids.map((id) => {
     const m = MODELS.find((x) => x.id === id);
     return `<option value="${escapeHtml(id)}">${escapeHtml(m ? `${m.label} (${m.note})` : id)}</option>`;
   }).join('');
-  select.value = settings.model;
+  select.value = selected;
+}
+
+function chooseModel(entry) {
+  const dlg = $('#redo');
+  const select = $('#redo-model');
+  fillModelSelect(select, settings.model);
   $('#redo-help').hidden = !entry.transcript;
   dlg.returnValue = '';
   dlg.showModal();
@@ -687,6 +692,7 @@ function formValues() {
 }
 
 async function openSettings() {
+  fillModelSelect(form.elements.model, settings.model);
   for (const [k, v] of Object.entries(settings)) if (form.elements[k]) form.elements[k].value = v;
   const info = $('#storage-info');
   const entries = await db.allEntries();
@@ -745,7 +751,6 @@ function paintHeader() {
 }
 
 async function start() {
-  $('#models').innerHTML = MODELS.map((m) => `<option value="${m.id}">${m.label} (${m.note})</option>`).join('');
   paintHeader();
   setInterval(paintHeader, 60_000);
   updateRecorderUI();
