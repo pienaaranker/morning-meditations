@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="112" fill="#f3e7d8"/>
+  <clipPath id="sky"><rect width="512" height="278"/></clipPath>
+  <circle cx="256" cy="260" r="112" fill="#d68660" clip-path="url(#sky)"/>
+  <g stroke="#e2aa8c" stroke-linecap="round">
+    <line x1="179" y1="306" x2="333" y2="306" stroke-width="14"/>
+    <line x1="210" y1="336" x2="302" y2="336" stroke-width="12"/>
+    <line x1="239" y1="362" x2="273" y2="362" stroke-width="10"/>
+  </g>
+</svg>

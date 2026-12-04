@@ -1,0 +1,541 @@
+import * as db from './db.js';
+import { transcribe, DEFAULT_MODEL } from './gemini.js';
+import * as github from './github.js';
+import { Recorder } from './recorder.js';
+import { audioExt, dayKey, dayLabel, escapeHtml, fileStem, fmtClock, fmtDuration, longDate, timeLabel } from './util.js';
+
+const $ = (sel, root = document) => root.querySelector(sel);
+
+// ---------------------------------------------------------------- settings
+
+const SETTINGS_KEY = 'mm.settings';
+const DEFAULTS = { geminiKey: '', model: DEFAULT_MODEL, vocabulary: '', githubRepo: 'pienaaranker/journal', githubToken: '', githubFolder: 'journal' };
+
+function loadSettings() {
+  try { return { ...DEFAULTS, ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') }; } catch { return { ...DEFAULTS }; }
+}
+let settings = loadSettings();
+
+function saveSettings(next) {
+  settings = { ...settings, ...next };
+  try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch { /* private mode */ }
+}
+
+function githubConfig(s = settings) {
+  const repo = s.githubRepo.trim().replace(/^https:\/\/github\.com\//, '').replace(/\.git$|\/$/g, '');
+  if (!s.githubToken.trim() || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return null;
+  return { token: s.githubToken.trim(), repo, folder: s.githubFolder.trim().replace(/^\/+|\/+$/g, '') };
+}
+
+// ---------------------------------------------------------------- small UI helpers
+
+let toastTimer;
+function toast(message) {
+  const el = $('#toast');
+  el.textContent = message;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 3600);
+}
+
+function confirmDialog(text, okLabel = 'OK', danger = false) {
+  const dlg = $('#confirm');
+  $('#confirm-text').textContent = text;
+  $('#confirm-ok').textContent = okLabel;
+  $('#confirm-ok').classList.toggle('danger', danger);
+  dlg.returnValue = '';
+  dlg.showModal();
+  return new Promise((resolve) => dlg.addEventListener('close', () => resolve(dlg.returnValue === 'ok'), { once: true }));
+}
+
+function greeting() {
+  const h = new Date().getHours();
+  return h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening';
+}
+
+// ---------------------------------------------------------------- recording
+
+const recordBtn = $('#record');
+const halo = $('.record-wrap');
+const recorder = new Recorder({ onLevel: (l) => halo.style.setProperty('--level', l.toFixed(3)) });
+let recState = 'idle'; // idle | starting | recording | paused
+let tick;
+
+function updateRecorderUI() {
+  const active = recState === 'recording' || recState === 'paused';
+  document.body.dataset.rec = recState;
+  recordBtn.setAttribute('aria-label', active ? 'Finish and save' : 'Start recording');
+  recordBtn.disabled = recState === 'starting';
+  $('#rec-actions').hidden = !active;
+  $('#pause').textContent = recState === 'paused' ? 'Resume' : 'Pause';
+  $('#hint').textContent = {
+    idle: 'Tap to begin', starting: 'Listening…', recording: 'Tap to finish', paused: 'Paused',
+  }[recState];
+  if (!active) $('#timer').textContent = '00:00';
+}
+
+async function startRecording() {
+  recState = 'starting';
+  updateRecorderUI();
+  try {
+    await recorder.start();
+  } catch (err) {
+    recState = 'idle';
+    updateRecorderUI();
+    toast(err.name === 'NotAllowedError' ? 'Microphone access is blocked. Allow it in your browser settings.'
+      : err.name === 'NotFoundError' ? 'No microphone found.'
+      : `Could not start recording: ${err.message}`);
+    return;
+  }
+  recState = 'recording';
+  updateRecorderUI();
+  tick = setInterval(() => { $('#timer').textContent = fmtClock(recorder.elapsed()); }, 250);
+  navigator.storage?.persist?.().catch(() => {});
+}
+
+async function finishRecording() {
+  clearInterval(tick);
+  const startedAt = recorder.startedAt;
+  const { blob, mimeType, duration } = await recorder.stop();
+  recState = 'idle';
+  updateRecorderUI();
+  if (duration < 1.5 || !blob.size) {
+    toast('That was very short, so nothing was saved.');
+    return;
+  }
+  await db.putEntry({
+    id: crypto.randomUUID(),
+    createdAt: startedAt,
+    duration,
+    mimeType,
+    audio: blob,
+    status: 'pending',
+    title: '',
+    transcript: '',
+    rev: 0,
+  });
+  await renderList();
+  processQueue();
+}
+
+recordBtn.addEventListener('click', () => {
+  if (recState === 'idle') startRecording();
+  else if (recState === 'recording' || recState === 'paused') finishRecording();
+});
+
+$('#pause').addEventListener('click', () => {
+  if (recState === 'recording') { recorder.pause(); recState = 'paused'; }
+  else if (recState === 'paused') { recorder.resume(); recState = 'recording'; }
+  updateRecorderUI();
+});
+
+$('#discard').addEventListener('click', async () => {
+  const wasRecording = recState === 'recording';
+  if (wasRecording) recorder.pause();
+  if (await confirmDialog('Let this one go? The recording will not be saved.', 'Discard', true)) {
+    clearInterval(tick);
+    recorder.cancel();
+    recState = 'idle';
+  } else if (wasRecording) {
+    recorder.resume();
+  }
+  updateRecorderUI();
+});
+
+window.addEventListener('beforeunload', (e) => {
+  if (recState === 'recording' || recState === 'paused') e.preventDefault();
+});
+
+// ---------------------------------------------------------------- transcription + backup queue
+
+let working = false;
+let runAgain = false;
+
+const needsSync = (e) => !e.remote?.audioSha || (e.status === 'done' && e.rev !== e.syncedRev);
+
+async function processQueue() {
+  if (working) { runAgain = true; return; }
+  working = true;
+  try {
+    do {
+      runAgain = false;
+      const oldestFirst = (await db.allEntries()).reverse();
+      for (const { id } of oldestFirst) {
+        if (!navigator.onLine) break;
+        let entry = await db.getEntry(id);
+        if (entry?.status === 'pending' && settings.geminiKey) entry = await runTranscription(entry);
+        const cfg = githubConfig();
+        if (entry && cfg && needsSync(entry)) await runSync(cfg, entry);
+      }
+    } while (runAgain);
+  } finally {
+    working = false;
+  }
+}
+
+async function runTranscription(entry) {
+  await db.updateEntry(entry.id, { status: 'transcribing', error: null });
+  await refresh(entry.id);
+  let patch;
+  try {
+    const { title, transcript } = await transcribe({
+      blob: entry.audio, mimeType: entry.mimeType,
+      apiKey: settings.geminiKey, model: settings.model, vocabulary: settings.vocabulary,
+    });
+    patch = (e) => ({
+      status: 'done', title, transcript, error: null,
+      model: settings.model, transcribedAt: Date.now(), rev: (e.rev ?? 0) + 1,
+    });
+  } catch (err) {
+    patch = { status: 'error', error: err.message };
+  }
+  const updated = await db.updateEntry(entry.id, patch);
+  await refresh(entry.id);
+  return updated;
+}
+
+async function runSync(cfg, entry) {
+  try {
+    await github.syncEntry(cfg, entry, (patch) => db.updateEntry(entry.id, patch));
+  } catch (err) {
+    await db.updateEntry(entry.id, { syncError: err.message });
+  }
+  await refresh(entry.id);
+}
+
+window.addEventListener('online', processQueue);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') processQueue();
+  else if (current?.saveTimer) saveEdits();
+});
+
+// ---------------------------------------------------------------- journal list
+
+function statusText(e) {
+  if (e.status === 'transcribing') return 'Writing it down…';
+  if (e.status === 'error') return 'Couldn’t transcribe. Tap to try again.';
+  if (e.status === 'pending') {
+    if (!settings.geminiKey) return 'Waiting for a Gemini key';
+    if (!navigator.onLine) return 'Will be written out when you’re online';
+    return 'Waiting to be written out';
+  }
+  return '';
+}
+
+function syncBadge(e) {
+  if (!githubConfig()) return '';
+  if (e.syncError) return '<span class="sync warn" title="Backup failed">Not backed up</span>';
+  if (!needsSync(e)) return '<span class="sync ok" title="Backed up to GitHub" aria-label="Backed up">✓</span>';
+  return '';
+}
+
+function cardHtml(e) {
+  const status = statusText(e);
+  return `
+    <a class="entry ${e.status}" href="#/entry/${e.id}">
+      <div class="entry-meta">
+        <span>${timeLabel(e.createdAt)}</span><span aria-hidden="true">·</span><span>${fmtDuration(e.duration)}</span>
+        ${syncBadge(e)}
+      </div>
+      <h3 class="entry-title">${escapeHtml(e.title || (e.status === 'done' ? 'Untitled' : 'Voice note'))}</h3>
+      ${e.transcript
+        ? `<p class="entry-excerpt">${escapeHtml(e.transcript)}</p>`
+        : `<p class="entry-status">${escapeHtml(status)}</p>`}
+    </a>`;
+}
+
+async function renderList() {
+  const entries = await db.allEntries();
+  const groups = new Map();
+  for (const e of entries) {
+    const key = dayKey(e.createdAt);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(e);
+  }
+  $('#entries').innerHTML = entries.length
+    ? [...groups.values()].map((list) => `
+        <h2 class="day">${escapeHtml(dayLabel(list[0].createdAt))}</h2>
+        ${list.map(cardHtml).join('')}`).join('')
+    : `<p class="empty">Your journal is empty.<br>Whatever is on your mind this morning is a good place to start.</p>`;
+  $('#setup-notice').hidden = Boolean(settings.geminiKey);
+}
+
+// ---------------------------------------------------------------- entry detail
+
+let current = null; // { id, url, audio, saveTimer }
+
+function detailHtml(e) {
+  return `
+    <header class="detail-top">
+      <button class="icon-btn" id="back" aria-label="Back to journal">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>
+      </button>
+      <p class="detail-date">${escapeHtml(longDate(e.createdAt))} · ${timeLabel(e.createdAt)}</p>
+    </header>
+
+    <input class="title-input" id="title" value="${escapeHtml(e.title)}" placeholder="Untitled" aria-label="Title" autocomplete="off">
+
+    <div class="player" id="player">
+      <button class="play" id="play" aria-label="Play">
+        <svg class="icon-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg>
+        <svg class="icon-pause" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="5" width="3.5" height="14" rx="1"/><rect x="13.5" y="5" width="3.5" height="14" rx="1"/></svg>
+      </button>
+      <input type="range" id="seek" min="0" max="${Math.max(1, e.duration).toFixed(2)}" step="0.01" value="0" aria-label="Position">
+      <span class="time" id="time">0:00 / ${fmtDuration(e.duration)}</span>
+    </div>
+
+    <p class="detail-status" id="detail-status"></p>
+    <textarea class="transcript" id="transcript" placeholder="The words will appear here." aria-label="Transcript"></textarea>
+
+    <footer class="detail-actions">
+      <button class="ghost" id="retranscribe">Transcribe again</button>
+      <a class="ghost button" id="download" download>Download audio</a>
+      <button class="ghost danger" id="delete">Delete</button>
+    </footer>
+    <p class="help" id="backup-status"></p>`;
+}
+
+function fillDetail(e) {
+  const title = $('#title');
+  const text = $('#transcript');
+  if (document.activeElement !== title) title.value = e.title || '';
+  if (document.activeElement !== text) { text.value = e.transcript || ''; autosize(text); }
+
+  const statusEl = $('#detail-status');
+  const status = e.status === 'error' ? `Couldn’t transcribe: ${e.error}` : statusText(e);
+  statusEl.textContent = status;
+  statusEl.hidden = !status;
+  statusEl.classList.toggle('error', e.status === 'error');
+  $('#retranscribe').textContent = e.status === 'error' ? 'Try again' : 'Transcribe again';
+  $('#retranscribe').disabled = e.status === 'transcribing' || e.status === 'pending';
+
+  const cfg = githubConfig();
+  $('#backup-status').textContent = !cfg ? 'Saved on this device.'
+    : e.syncError ? `Saved on this device. Backup failed: ${e.syncError}`
+    : needsSync(e) ? 'Saved on this device. Backing up…'
+    : `Saved on this device and backed up to ${cfg.repo}.`;
+}
+
+function autosize(el) {
+  el.style.height = 'auto';
+  el.style.height = `${el.scrollHeight + 2}px`;
+}
+
+async function showDetail(id) {
+  const e = await db.getEntry(id);
+  if (!e) { location.replace('#/'); return; }
+  closeDetail();
+  const view = $('#detail');
+  view.innerHTML = detailHtml(e);
+  $('#home').hidden = true;
+  view.hidden = false;
+  window.scrollTo(0, 0);
+
+  const url = URL.createObjectURL(e.audio);
+  const audio = new Audio(url);
+  current = { id, url, audio, saveTimer: null };
+  fillDetail(e);
+  wirePlayer(audio, e.duration);
+
+  const download = $('#download');
+  download.href = url;
+  download.download = `${fileStem(e.createdAt)}.${audioExt(e.mimeType)}`;
+
+  $('#back').addEventListener('click', () => (history.state?.fromHome ? history.back() : location.assign('#/')));
+
+  const scheduleSave = () => {
+    clearTimeout(current.saveTimer);
+    current.saveTimer = setTimeout(saveEdits, 600);
+  };
+  $('#title').addEventListener('input', scheduleSave);
+  $('#transcript').addEventListener('input', (ev) => { autosize(ev.target); scheduleSave(); });
+  $('#title').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') ev.target.blur(); });
+
+  $('#retranscribe').addEventListener('click', async () => {
+    const entry = await db.getEntry(id);
+    if (entry.transcript && !(await confirmDialog('Replace this text with a fresh transcription? Your edits will be lost.', 'Replace'))) return;
+    if (!settings.geminiKey) { toast('Add your Gemini key in settings first.'); openSettings(); return; }
+    await db.updateEntry(id, { status: 'pending', error: null });
+    await refresh(id);
+    processQueue();
+  });
+
+  $('#delete').addEventListener('click', async () => {
+    const entry = await db.getEntry(id);
+    const cfg = githubConfig();
+    const remote = cfg && (entry.remote?.audioPath || entry.remote?.mdPath);
+    const ok = await confirmDialog(
+      remote ? 'Delete this entry from this device and from your GitHub backup?' : 'Delete this entry? This can’t be undone.',
+      'Delete', true);
+    if (!ok) return;
+    if (remote) {
+      try { await github.deleteRemote(cfg, entry); } catch (err) {
+        if (!(await confirmDialog(`Couldn’t remove it from GitHub (${err.message}). Delete it from this device anyway?`, 'Delete', true))) return;
+      }
+    }
+    await db.deleteEntry(id);
+    location.replace('#/');
+  });
+}
+
+async function saveEdits() {
+  if (!current) return;
+  clearTimeout(current.saveTimer);
+  current.saveTimer = null;
+  const title = $('#title')?.value.trim() ?? '';
+  const transcript = $('#transcript')?.value ?? '';
+  const id = current.id;
+  const entry = await db.getEntry(id);
+  if (!entry || (entry.title === title && entry.transcript === transcript)) return;
+  await db.updateEntry(id, (e) => ({
+    title, transcript, rev: (e.rev ?? 0) + 1,
+    ...(e.status !== 'done' && transcript.trim() && { status: 'done', error: null }),
+  }));
+}
+
+// Edits are saved locally as you type but only backed up when you leave the entry,
+// so a long edit becomes one commit rather than dozens.
+function closeDetail() {
+  if (!current) return;
+  (current.saveTimer ? saveEdits() : Promise.resolve()).then(processQueue);
+  current.audio.pause();
+  URL.revokeObjectURL(current.url);
+  current = null;
+}
+
+function wirePlayer(audio, duration) {
+  const play = $('#play');
+  const seek = $('#seek');
+  const time = $('#time');
+  let dragging = false;
+  // MediaRecorder WebM files often report Infinity as duration, so use the recorded length.
+  const total = () => (Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : duration);
+  const show = (t) => { time.textContent = `${fmtDuration(t)} / ${fmtDuration(total())}`; };
+
+  play.addEventListener('click', () => (audio.paused ? audio.play() : audio.pause()));
+  audio.addEventListener('play', () => { $('#player').classList.add('playing'); play.setAttribute('aria-label', 'Pause'); });
+  audio.addEventListener('pause', () => { $('#player').classList.remove('playing'); play.setAttribute('aria-label', 'Play'); });
+  audio.addEventListener('ended', () => { seek.value = 0; show(0); });
+  audio.addEventListener('timeupdate', () => {
+    if (dragging) return;
+    seek.max = total();
+    seek.value = audio.currentTime;
+    show(audio.currentTime);
+  });
+  seek.addEventListener('input', () => { dragging = true; show(+seek.value); });
+  seek.addEventListener('change', () => { audio.currentTime = +seek.value; dragging = false; });
+}
+
+// ---------------------------------------------------------------- routing
+
+async function refresh(id) {
+  await renderList();
+  if (current && (!id || id === current.id)) {
+    const e = await db.getEntry(current.id);
+    if (e) fillDetail(e);
+  }
+}
+
+function route() {
+  const match = location.hash.match(/^#\/entry\/([\w-]+)$/);
+  if (match) {
+    showDetail(match[1]);
+    return;
+  }
+  closeDetail();
+  $('#detail').hidden = true;
+  $('#detail').innerHTML = '';
+  $('#home').hidden = false;
+  renderList();
+}
+
+$('#entries').addEventListener('click', (ev) => {
+  const link = ev.target.closest('a.entry');
+  if (!link) return;
+  ev.preventDefault();
+  history.pushState({ fromHome: true }, '', link.getAttribute('href'));
+  route();
+});
+
+window.addEventListener('hashchange', route);
+window.addEventListener('popstate', route);
+
+// ---------------------------------------------------------------- settings dialog
+
+const settingsDlg = $('#settings');
+const form = $('#settings-form');
+
+function formValues() {
+  return Object.fromEntries(Object.keys(DEFAULTS).map((k) => [k, (form.elements[k]?.value ?? '').trim()]));
+}
+
+async function openSettings() {
+  for (const [k, v] of Object.entries(settings)) if (form.elements[k]) form.elements[k].value = v;
+  const info = $('#storage-info');
+  const entries = await db.allEntries();
+  const bytes = entries.reduce((n, e) => n + (e.audio?.size ?? 0), 0);
+  const persisted = await navigator.storage?.persisted?.().catch(() => false);
+  info.textContent = `${entries.length} ${entries.length === 1 ? 'entry' : 'entries'}, ${(bytes / 1048576).toFixed(1)} MB of audio on this device.`
+    + (persisted ? ' Storage is marked as persistent.' : '');
+  settingsDlg.returnValue = '';
+  settingsDlg.showModal();
+}
+
+document.addEventListener('click', (ev) => {
+  if (ev.target.closest('[data-open-settings]')) openSettings();
+});
+$('#close-settings').addEventListener('click', () => settingsDlg.close('cancel'));
+settingsDlg.addEventListener('close', async () => {
+  if (settingsDlg.returnValue !== 'save') return;
+  const values = formValues();
+  saveSettings({ ...values, model: values.model || DEFAULT_MODEL });
+  // A new key or token is a fresh chance for anything that failed before.
+  for (const e of await db.allEntries()) {
+    if (e.status === 'error' || e.syncError) await db.updateEntry(e.id, { ...(e.status === 'error' && { status: 'pending' }), syncError: null });
+  }
+  await refresh();
+  processQueue();
+});
+
+$('#test-github').addEventListener('click', async (ev) => {
+  const cfg = githubConfig({ ...DEFAULTS, ...formValues() });
+  if (!cfg) { toast('Add a repository like your-name/journal and a token.'); return; }
+  ev.target.disabled = true;
+  try {
+    const repo = await github.testConnection(cfg);
+    toast(repo.private ? `Connected to ${repo.full_name}.` : `Connected, but ${repo.full_name} is public. Consider making it private.`);
+  } catch (err) {
+    toast(`GitHub: ${err.message}`);
+  } finally {
+    ev.target.disabled = false;
+  }
+});
+
+$('#sync-now').addEventListener('click', () => {
+  form.requestSubmit(form.querySelector('button[value="save"]'));
+  toast('Backing up…');
+});
+
+// ---------------------------------------------------------------- start
+
+function paintHeader() {
+  $('#greeting').textContent = greeting();
+  $('#today').textContent = new Date().toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' });
+}
+
+async function start() {
+  paintHeader();
+  setInterval(paintHeader, 60_000);
+  updateRecorderUI();
+
+  // An entry left "transcribing" means the app was closed mid-request.
+  for (const e of await db.allEntries()) {
+    if (e.status === 'transcribing') await db.updateEntry(e.id, { status: 'pending' });
+  }
+  route();
+  processQueue();
+
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+}
+
+start();

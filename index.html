@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Morning Meditations</title>
+  <meta name="description" content="Speak your morning thoughts. They come back as a journal.">
+  <meta name="theme-color" content="#f6f1ea" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#161412" media="(prefers-color-scheme: dark)">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Mornings">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <main>
+    <section id="home" class="view">
+      <header class="top">
+        <div>
+          <p class="greeting" id="greeting">Good morning</p>
+          <h1 class="today" id="today"></h1>
+        </div>
+        <button class="icon-btn" data-open-settings aria-label="Settings">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+        </button>
+      </header>
+
+      <section class="recorder" aria-label="Recorder">
+        <div class="record-wrap">
+          <button class="record" id="record" aria-label="Start recording">
+            <svg class="icon-mic" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+            <svg class="icon-stop" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2.5"/></svg>
+          </button>
+        </div>
+        <p class="timer" id="timer">00:00</p>
+        <p class="hint" id="hint">Tap to begin</p>
+        <div class="rec-actions" id="rec-actions" hidden>
+          <button class="ghost" id="pause">Pause</button>
+          <button class="ghost" id="discard">Discard</button>
+        </div>
+      </section>
+
+      <p class="notice" id="setup-notice" hidden>
+        Add your Gemini key in <button class="link" data-open-settings>settings</button> and your notes will be written out for you.
+      </p>
+
+      <section class="entries" id="entries" aria-label="Journal"></section>
+    </section>
+
+    <section id="detail" class="view" hidden></section>
+  </main>
+
+  <dialog id="settings" aria-labelledby="settings-title">
+    <form method="dialog" id="settings-form">
+      <header class="sheet-head">
+        <h2 id="settings-title">Settings</h2>
+        <button type="button" class="icon-btn" id="close-settings" aria-label="Close">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </header>
+
+      <fieldset>
+        <legend>Transcription</legend>
+        <label>Gemini API key
+          <input name="geminiKey" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" placeholder="AIza…">
+        </label>
+        <p class="help">Free from <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Google AI Studio</a>. Kept only on this device.</p>
+        <label>Model
+          <input name="model" list="models" spellcheck="false" autocapitalize="off">
+        </label>
+        <datalist id="models">
+          <option value="gemini-3.8-flash">
+          <option value="gemini-3.6-flash">
+          <option value="gemini-4-hydrogen">
+          <option value="gemini-3.5-flash-lite">
+        </datalist>
+        <label>Words to listen for
+          <textarea name="vocabulary" rows="2" placeholder="Names, places, words Gemini might not know"></textarea>
+        </label>
+      </fieldset>
+
+      <fieldset>
+        <legend>Back up to GitHub <span class="optional">optional</span></legend>
+        <p class="help">Each entry goes to a private repo as Markdown, with its audio beside it.</p>
+        <label>Repository
+          <input name="githubRepo" placeholder="your-name/journal" spellcheck="false" autocapitalize="off" autocomplete="off">
+        </label>
+        <label>Access token
+          <input name="githubToken" type="password" placeholder="github_pat_…" spellcheck="false" autocapitalize="off" autocomplete="off">
+        </label>
+        <label>Folder
+          <input name="githubFolder" placeholder="journal" spellcheck="false" autocapitalize="off">
+        </label>
+        <div class="row">
+          <button type="button" class="ghost" id="test-github">Test connection</button>
+          <button type="button" class="ghost" id="sync-now">Back up now</button>
+        </div>
+      </fieldset>
+
+      <p class="help" id="storage-info"></p>
+
+      <footer class="sheet-foot">
+        <button value="save" class="primary">Save</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog id="confirm" class="confirm" aria-labelledby="confirm-text">
+    <form method="dialog">
+      <p id="confirm-text"></p>
+      <div class="row end">
+        <button value="cancel" class="ghost">Cancel</button>
+        <button value="ok" class="primary" id="confirm-ok">OK</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
