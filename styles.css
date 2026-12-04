@@ -192,16 +192,6 @@ body[data-rec="paused"] .timer { color: var(--text); }
 
 .rec-actions { display: flex; gap: 10px; margin-top: 20px; }
 
-.link.quiet {
-  margin-top: 18px;
-  color: var(--muted);
-  font-size: .88rem;
-  text-decoration-color: var(--faint);
-}
-body[data-rec="recording"] #import-btn,
-body[data-rec="paused"] #import-btn,
-body[data-rec="starting"] #import-btn { visibility: hidden; }
-
 /* Keep the journal quiet while you speak. */
 body[data-rec="recording"] .entries,
 body[data-rec="paused"] .entries,

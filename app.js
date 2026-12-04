@@ -197,6 +197,10 @@ importInput.addEventListener('change', async () => {
   }
   navigator.storage?.persist?.().catch(() => {});
   toast(added.length === 1 ? 'Added to your journal.' : `Added ${added.length} recordings to your journal.`);
+  // Back to the journal to watch them being written out, unless settings has unsaved changes.
+  if (settingsDlg.open && Object.entries(formValues()).every(([k, v]) => v === String(settings[k] ?? '').trim())) {
+    settingsDlg.close('cancel');
+  }
   await renderList();
   processQueue();
 });

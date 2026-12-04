@@ -63,7 +63,7 @@ your Pages domain as an HTTP referrer.
 
 1. In Voice Memos, open a recording, tap **⋯ → Share → Save to Files**. To do several at once,
    tap **Edit** in the list, select them, then **Share → Save to Files**.
-2. In the app, tap **Import recordings** under the record button and pick the files.
+2. In the app, open **Settings** (the gear), tap **Import recordings…** and pick the files.
 3. Check the dates and tap **Add to journal**.
 
 The recording time is read from inside the `.m4a` file, so it's usually already right. If the

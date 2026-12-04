@@ -43,9 +43,6 @@
           <button class="ghost" id="pause">Pause</button>
           <button class="ghost" id="discard">Discard</button>
         </div>
-        <button class="link quiet" id="import-btn">Import recordings</button>
-        <input type="file" id="import-input" multiple hidden>
-        <input type="file" id="replace-input" hidden>
       </section>
 
       <p class="notice" id="setup-notice" hidden>
@@ -108,6 +105,14 @@
         </div>
       </fieldset>
 
+      <fieldset>
+        <legend>Import</legend>
+        <p class="help">Bring in recordings made elsewhere, such as iPhone Voice Memos saved to Files.</p>
+        <div class="row">
+          <button type="button" class="ghost" id="import-btn">Import recordings…</button>
+        </div>
+      </fieldset>
+
       <p class="help" id="storage-info"></p>
 
       <footer class="sheet-foot">
@@ -153,6 +158,9 @@
       </div>
     </form>
   </dialog>
+
+  <input type="file" id="import-input" multiple hidden>
+  <input type="file" id="replace-input" hidden>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 </body>
