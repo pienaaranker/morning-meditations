@@ -1,7 +1,8 @@
 import * as db from './db.js';
-import { transcribe, DEFAULT_MODEL } from './gemini.js';
+import { transcribe, DEFAULT_MODEL, MODELS } from './gemini.js';
 import * as github from './github.js';
 import { Recorder } from './recorder.js';
+import { keepAwake } from './wake.js';
 import { ACCEPT, readFiles } from './import.js';
 import { audioExt, dayKey, dayLabel, escapeHtml, fileStem, fmtClock, fmtDuration, longDate, timeLabel, toLocalInput } from './util.js';
 
@@ -219,14 +220,24 @@ function importDialog(items) {
 
 // ---------------------------------------------------------------- transcription + backup queue
 
+// Live progress for notes being written out, kept in memory only.
+const progress = new Map();
+const AUTO_RETRIES = 4;
+const BACKOFF_MS = [20_000, 60_000, 5 * 60_000, 15 * 60_000];
 let working = false;
 let runAgain = false;
+let retryTimer;
+// Counts trips to the background, to tell "the phone paused us" apart from real failures.
+let hiddenCount = 0;
 
 const needsSync = (e) => !e.remote?.audioSha || (e.status === 'done' && e.rev !== e.syncedRev);
+const isDue = (e) => e.status === 'pending' && (!e.retryAt || e.retryAt <= Date.now());
 
 async function processQueue() {
   if (working) { runAgain = true; return; }
   working = true;
+  clearTimeout(retryTimer);
+  let release;
   try {
     do {
       runAgain = false;
@@ -234,35 +245,68 @@ async function processQueue() {
       for (const { id } of oldestFirst) {
         if (!navigator.onLine) break;
         let entry = await db.getEntry(id);
-        if (entry?.status === 'pending' && settings.geminiKey) entry = await runTranscription(entry);
         const cfg = githubConfig();
+        const transcribeNow = entry && isDue(entry) && settings.geminiKey;
+        if (!transcribeNow && !(entry && cfg && needsSync(entry))) continue;
+        release ??= keepAwake();
+        if (transcribeNow) {
+          const result = await runTranscription(entry);
+          if (result.interrupted) break; // carry on when the app is back in front
+          entry = result.entry;
+        }
         if (entry && cfg && needsSync(entry)) await runSync(cfg, entry);
       }
     } while (runAgain);
   } finally {
     working = false;
+    release?.();
+    scheduleRetry();
   }
 }
 
+async function scheduleRetry() {
+  const next = Math.min(...(await db.allEntries()).filter((e) => e.status === 'pending' && e.retryAt > Date.now()).map((e) => e.retryAt));
+  clearTimeout(retryTimer);
+  if (Number.isFinite(next)) retryTimer = setTimeout(processQueue, next - Date.now() + 500);
+}
+
 async function runTranscription(entry) {
-  await db.updateEntry(entry.id, { status: 'transcribing', error: null });
+  const model = entry.modelOverride || settings.model;
+  await db.updateEntry(entry.id, { status: 'transcribing' });
+  progress.set(entry.id, { stage: 'preparing', duration: entry.duration });
+  $('#working-notice').hidden = false;
   await refresh(entry.id);
+
+  const hiddenBefore = hiddenCount;
   let patch;
+  let interrupted = false;
   try {
     const { title, transcript } = await transcribe({
-      blob: entry.audio, mimeType: entry.mimeType,
-      apiKey: settings.geminiKey, model: settings.model, vocabulary: settings.vocabulary,
+      blob: entry.audio, mimeType: entry.mimeType, apiKey: settings.geminiKey, model, vocabulary: settings.vocabulary,
+      cachedFile: entry.geminiFile,
+      onFileUploaded: (geminiFile) => db.updateEntry(entry.id, { geminiFile }),
+      onProgress: (p) => setProgress(entry.id, { ...p, duration: entry.duration }),
     });
     patch = (e) => ({
-      status: 'done', title, transcript, error: null,
-      model: settings.model, transcribedAt: Date.now(), rev: (e.rev ?? 0) + 1,
+      status: 'done', title, transcript, error: null, attempts: 0, retryAt: null, modelOverride: null,
+      model, transcribedAt: Date.now(), rev: (e.rev ?? 0) + 1,
     });
   } catch (err) {
-    patch = { status: 'error', error: err.message };
+    interrupted = hiddenCount !== hiddenBefore;
+    const attempts = (entry.attempts ?? 0) + (interrupted ? 0 : 1);
+    if (interrupted) {
+      patch = { status: 'pending', error: 'Paused while the app was in the background', retryAt: null };
+    } else if (err.transient && attempts < AUTO_RETRIES) {
+      patch = { status: 'pending', attempts, error: err.message, retryAt: Date.now() + (err.retryAfter ?? BACKOFF_MS[attempts - 1]) };
+    } else {
+      patch = { status: 'error', attempts, error: err.message, retryAt: null };
+    }
   }
+  progress.delete(entry.id);
+  $('#working-notice').hidden = true;
   const updated = await db.updateEntry(entry.id, patch);
   await refresh(entry.id);
-  return updated;
+  return { entry: updated, interrupted };
 }
 
 async function runSync(cfg, entry) {
@@ -274,23 +318,90 @@ async function runSync(cfg, entry) {
   await refresh(entry.id);
 }
 
+async function retryEntry(id) {
+  await db.updateEntry(id, (e) => ({
+    status: e.status === 'done' ? 'done' : 'pending', attempts: 0, retryAt: null, error: null, syncError: null,
+  }));
+  await refresh(id);
+  processQueue();
+}
+
 window.addEventListener('online', processQueue);
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') processQueue();
-  else if (current?.saveTimer) saveEdits();
+  else {
+    hiddenCount++;
+    if (current?.saveTimer) saveEdits();
+  }
 });
+
+// ---------------------------------------------------------------- progress
+
+function progressInfo(p) {
+  if (p.stage === 'upload') {
+    const share = p.total ? p.loaded / p.total : 0;
+    return { pct: 0.02 + 0.33 * share, label: `Sending the audio · ${Math.round(share * 100)}%` };
+  }
+  if (p.stage === 'listening') return { pct: 0.38, label: 'Gemini is listening…' };
+  if (p.stage === 'writing') {
+    const words = p.text.trim().split(/\s+/).length;
+    // A rough guess of how many words to expect, only used to move the bar along.
+    const expected = Math.max(60, (p.duration / 60) * 110);
+    return { pct: 0.4 + 0.58 * Math.min(1, words / expected), label: `Writing it down · ${words} words` };
+  }
+  return { pct: 0.02, label: 'Getting the audio ready…' };
+}
+
+function progressHtml(p) {
+  const { pct, label } = progressInfo(p);
+  return `
+    <span class="progress ${p.stage}" role="progressbar" aria-label="${escapeHtml(label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(pct * 100)}">
+      <span style="width:${(pct * 100).toFixed(1)}%"></span>
+    </span>
+    <span class="progress-label">${escapeHtml(label)}</span>`;
+}
+
+let progressFrame;
+function setProgress(id, p) {
+  progress.set(id, p);
+  if (!progressFrame) progressFrame = requestAnimationFrame(paintProgress);
+}
+
+function paintProgress() {
+  progressFrame = null;
+  for (const [id, p] of progress) {
+    const slot = document.querySelector(`.entry[data-id="${id}"] .entry-status`);
+    if (slot) slot.innerHTML = progressHtml(p);
+    if (current?.id === id) {
+      $('#detail-status').innerHTML = progressHtml(p);
+      if (p.stage === 'writing') {
+        const text = $('#transcript');
+        text.value = p.text;
+        autosize(text);
+      }
+    }
+  }
+}
 
 // ---------------------------------------------------------------- journal list
 
 function statusText(e) {
-  if (e.status === 'transcribing') return 'Writing it down…';
-  if (e.status === 'error') return 'Couldn’t transcribe. Tap to try again.';
+  if (e.status === 'transcribing') return 'Getting the audio ready…';
+  if (e.status === 'error') return `Couldn’t write this one out: ${e.error}`;
   if (e.status === 'pending') {
     if (!settings.geminiKey) return 'Waiting for a Gemini key';
     if (!navigator.onLine) return 'Will be written out when you’re online';
+    if (e.retryAt > Date.now()) return `Didn’t finish (${e.error}). Trying again at ${timeLabel(e.retryAt)}.`;
     return 'Waiting to be written out';
   }
   return '';
+}
+
+function statusHtml(e) {
+  if (e.status === 'transcribing') return progressHtml(progress.get(e.id) ?? { stage: 'preparing' });
+  const text = `<span class="status-text">${escapeHtml(statusText(e))}</span>`;
+  const retry = e.status === 'error' ? 'Try again' : e.status === 'pending' && e.retryAt > Date.now() ? 'Try now' : '';
+  return retry ? `${text}<button class="ghost small retry" data-retry="${e.id}">${retry}</button>` : text;
 }
 
 function syncBadge(e) {
@@ -301,18 +412,19 @@ function syncBadge(e) {
 }
 
 function cardHtml(e) {
-  const status = statusText(e);
   return `
-    <a class="entry ${e.status}" href="#/entry/${e.id}">
+    <article class="entry ${e.status}" data-id="${e.id}">
       <div class="entry-meta">
         <span>${timeLabel(e.createdAt)}</span><span aria-hidden="true">·</span><span>${fmtDuration(e.duration)}</span>
         ${syncBadge(e)}
       </div>
-      <h3 class="entry-title">${escapeHtml(e.title || (e.status === 'done' ? 'Untitled' : 'Voice note'))}</h3>
-      ${e.transcript
+      <h3 class="entry-title">
+        <a class="entry-link" href="#/entry/${e.id}">${escapeHtml(e.title || (e.status === 'done' ? 'Untitled' : 'Voice note'))}</a>
+      </h3>
+      ${e.status === 'done'
         ? `<p class="entry-excerpt">${escapeHtml(e.transcript)}</p>`
-        : `<p class="entry-status">${escapeHtml(status)}</p>`}
-    </a>`;
+        : `<div class="entry-status">${statusHtml(e)}</div>`}
+    </article>`;
 }
 
 async function renderList() {
@@ -329,6 +441,10 @@ async function renderList() {
         ${list.map(cardHtml).join('')}`).join('')
     : `<p class="empty">Your journal is empty.<br>Whatever is on your mind this morning is a good place to start.</p>`;
   $('#setup-notice').hidden = Boolean(settings.geminiKey);
+
+  const failed = entries.filter((e) => e.status === 'error' || e.syncError).length;
+  $('#failed-notice').hidden = failed < 2;
+  $('#failed-count').textContent = `${failed} notes didn’t finish.`;
 }
 
 // ---------------------------------------------------------------- entry detail
@@ -355,11 +471,11 @@ function detailHtml(e) {
       <span class="time" id="time">0:00 / ${fmtDuration(e.duration)}</span>
     </div>
 
-    <p class="detail-status" id="detail-status"></p>
+    <div class="detail-status" id="detail-status"></div>
     <textarea class="transcript" id="transcript" placeholder="The words will appear here." aria-label="Transcript"></textarea>
 
     <footer class="detail-actions">
-      <button class="ghost" id="retranscribe">Transcribe again</button>
+      <button class="ghost" id="retranscribe">Transcribe again…</button>
       <a class="ghost button" id="download" download>Download audio</a>
       <button class="ghost danger" id="delete">Delete</button>
     </footer>
@@ -370,21 +486,43 @@ function fillDetail(e) {
   const title = $('#title');
   const text = $('#transcript');
   if (document.activeElement !== title) title.value = e.title || '';
-  if (document.activeElement !== text) { text.value = e.transcript || ''; autosize(text); }
+  const transcribing = e.status === 'transcribing';
+  if (document.activeElement !== text) {
+    text.value = transcribing ? (progress.get(e.id)?.text ?? '') : e.transcript || '';
+    autosize(text);
+  }
+  text.readOnly = transcribing;
 
   const statusEl = $('#detail-status');
-  const status = e.status === 'error' ? `Couldn’t transcribe: ${e.error}` : statusText(e);
-  statusEl.textContent = status;
-  statusEl.hidden = !status;
+  statusEl.innerHTML = e.status === 'done' ? '' : statusHtml(e);
+  statusEl.hidden = e.status === 'done';
   statusEl.classList.toggle('error', e.status === 'error');
-  $('#retranscribe').textContent = e.status === 'error' ? 'Try again' : 'Transcribe again';
-  $('#retranscribe').disabled = e.status === 'transcribing' || e.status === 'pending';
+  $('#retranscribe').disabled = transcribing;
 
   const cfg = githubConfig();
-  $('#backup-status').textContent = !cfg ? 'Saved on this device.'
+  const by = e.model && e.status === 'done' ? `Written out by ${modelLabel(e.model)}. ` : '';
+  $('#backup-status').textContent = by + (!cfg ? 'Saved on this device.'
     : e.syncError ? `Saved on this device. Backup failed: ${e.syncError}`
     : needsSync(e) ? 'Saved on this device. Backing up…'
-    : `Saved on this device and backed up to ${cfg.repo}.`;
+    : `Saved on this device and backed up to ${cfg.repo}.`);
+}
+
+const modelLabel = (id) => MODELS.find((m) => m.id === id)?.label ?? id;
+
+/** Asks which model to use for another go at a note. Resolves to a model id, or null. */
+function chooseModel(entry) {
+  const dlg = $('#redo');
+  const select = $('#redo-model');
+  const ids = [...new Set([settings.model, ...MODELS.map((m) => m.id)])];
+  select.innerHTML = ids.map((id) => {
+    const m = MODELS.find((x) => x.id === id);
+    return `<option value="${escapeHtml(id)}">${escapeHtml(m ? `${m.label} (${m.note})` : id)}</option>`;
+  }).join('');
+  select.value = settings.model;
+  $('#redo-help').hidden = !entry.transcript;
+  dlg.returnValue = '';
+  dlg.showModal();
+  return new Promise((resolve) => dlg.addEventListener('close', () => resolve(dlg.returnValue === 'ok' ? select.value : null), { once: true }));
 }
 
 function autosize(el) {
@@ -423,12 +561,18 @@ async function showDetail(id) {
   $('#title').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') ev.target.blur(); });
 
   $('#retranscribe').addEventListener('click', async () => {
-    const entry = await db.getEntry(id);
-    if (entry.transcript && !(await confirmDialog('Replace this text with a fresh transcription? Your edits will be lost.', 'Replace'))) return;
     if (!settings.geminiKey) { toast('Add your Gemini key in settings first.'); openSettings(); return; }
-    await db.updateEntry(id, { status: 'pending', error: null });
+    const model = await chooseModel(await db.getEntry(id));
+    if (!model) return;
+    await db.updateEntry(id, {
+      status: 'pending', error: null, attempts: 0, retryAt: null, modelOverride: model === settings.model ? null : model,
+    });
     await refresh(id);
     processQueue();
+  });
+
+  $('#detail-status').addEventListener('click', (ev) => {
+    if (ev.target.closest('[data-retry]')) retryEntry(id);
   });
 
   $('#delete').addEventListener('click', async () => {
@@ -521,7 +665,9 @@ function route() {
 }
 
 $('#entries').addEventListener('click', (ev) => {
-  const link = ev.target.closest('a.entry');
+  const retry = ev.target.closest('[data-retry]');
+  if (retry) { retryEntry(retry.dataset.retry); return; }
+  const link = ev.target.closest('a.entry-link');
   if (!link) return;
   ev.preventDefault();
   history.pushState({ fromHome: true }, '', link.getAttribute('href'));
@@ -562,10 +708,14 @@ settingsDlg.addEventListener('close', async () => {
   saveSettings({ ...values, model: values.model || DEFAULT_MODEL });
   // A new key or token is a fresh chance for anything that failed before.
   for (const e of await db.allEntries()) {
-    if (e.status === 'error' || e.syncError) await db.updateEntry(e.id, { ...(e.status === 'error' && { status: 'pending' }), syncError: null });
+    if (e.status === 'error' || e.syncError || e.retryAt) await retryEntry(e.id);
   }
-  await refresh();
-  processQueue();
+});
+
+$('#retry-all').addEventListener('click', async () => {
+  for (const e of await db.allEntries()) {
+    if (e.status === 'error' || e.syncError) await retryEntry(e.id);
+  }
 });
 
 $('#test-github').addEventListener('click', async (ev) => {
@@ -595,6 +745,7 @@ function paintHeader() {
 }
 
 async function start() {
+  $('#models').innerHTML = MODELS.map((m) => `<option value="${m.id}">${m.label} (${m.note})</option>`).join('');
   paintHeader();
   setInterval(paintHeader, 60_000);
   updateRecorderUI();
@@ -610,7 +761,7 @@ async function start() {
     // When an update has been installed, reload into it, unless you're mid-recording or editing.
     const hadController = Boolean(navigator.serviceWorker.controller);
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (hadController && recState === 'idle' && !current) location.reload();
+      if (hadController && recState === 'idle' && !current && !working) location.reload();
     });
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }

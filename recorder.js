@@ -1,17 +1,16 @@
 // Wraps MediaRecorder with pause/resume, a level meter and a screen wake lock
 // (phones stop recording when the screen locks).
+import { keepAwake } from './wake.js';
+
 const MIME_CANDIDATES = ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus', 'audio/mp4;codecs=mp4a.40.2', 'audio/mp4', 'audio/webm'];
 
 export class Recorder {
-  #stream; #rec; #chunks = []; #ctx; #raf; #wakeLock;
+  #stream; #rec; #chunks = []; #ctx; #raf; #release;
   #accumulated = 0; #segmentStart = 0; #onLevel;
   startedAt = 0;
 
   constructor({ onLevel } = {}) {
     this.#onLevel = onLevel ?? (() => {});
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible' && this.#rec) this.#lock();
-    });
   }
 
   get state() { return this.#rec?.state ?? 'inactive'; }
@@ -29,7 +28,7 @@ export class Recorder {
     this.#accumulated = 0;
     this.#segmentStart = performance.now();
     this.#meter();
-    this.#lock();
+    this.#release = keepAwake();
   }
 
   pause() {
@@ -96,16 +95,12 @@ export class Recorder {
     }
   }
 
-  async #lock() {
-    try { this.#wakeLock = await navigator.wakeLock?.request('screen'); } catch { /* not supported or denied */ }
-  }
-
   #cleanup() {
     cancelAnimationFrame(this.#raf);
     this.#ctx?.close().catch(() => {});
     this.#stream?.getTracks().forEach((t) => t.stop());
-    this.#wakeLock?.release().catch(() => {});
-    this.#rec = this.#ctx = this.#stream = this.#wakeLock = undefined;
+    this.#release?.();
+    this.#rec = this.#ctx = this.#stream = this.#release = undefined;
     this.#onLevel(0);
   }
 }

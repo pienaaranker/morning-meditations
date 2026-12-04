@@ -262,6 +262,7 @@ body[data-rec="paused"] .notice {
 }
 
 .entry {
+  position: relative;
   display: block;
   margin-bottom: 12px;
   padding: 18px 20px;
@@ -294,6 +295,13 @@ body[data-rec="paused"] .notice {
   font: 400 1.25rem/1.3 var(--serif);
 }
 
+/* The whole card opens the entry; buttons inside it sit above the link. */
+.entry-link { color: inherit; text-decoration: none; }
+.entry-link::after { content: ""; position: absolute; inset: 0; border-radius: inherit; }
+.entry-link:focus-visible { outline: none; }
+.entry:has(.entry-link:focus-visible) { outline: 2px solid var(--accent); outline-offset: 3px; }
+.entry button { position: relative; z-index: 1; }
+
 .entry-excerpt {
   margin: 0;
   color: var(--muted);
@@ -304,11 +312,49 @@ body[data-rec="paused"] .notice {
   overflow: hidden;
 }
 
-.entry-status { margin: 0; color: var(--muted); font-size: .92rem; font-style: italic; }
-.entry.error .entry-status { color: var(--danger); font-style: normal; }
-.entry.transcribing .entry-status { animation: fade 1.8s ease-in-out infinite; }
+.entry-status, .detail-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  color: var(--muted);
+  font-size: .92rem;
+}
+.status-text { flex: 1 1 200px; font-style: italic; }
+.entry.error .status-text, .detail-status.error .status-text { color: var(--danger); font-style: normal; }
 
-@keyframes fade { 50% { opacity: .4; } }
+.progress {
+  position: relative;
+  display: block;
+  flex: 1 0 100%;
+  height: 4px;
+  margin-top: 4px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--surface-2);
+}
+.progress > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width .6s ease;
+}
+/* While Gemini thinks there's nothing to measure, so let a soft light drift across. */
+.progress.listening::after, .progress.preparing::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--accent) 45%, transparent), transparent);
+  animation: drift 1.8s ease-in-out infinite;
+}
+.progress-label { font-variant-numeric: tabular-nums; }
+
+@keyframes drift { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
+
+.ghost.small { min-height: 32px; padding: 4px 14px; font-size: .85rem; }
+
+.notice.working { background: var(--accent-ring); color: var(--text); }
 
 .empty {
   margin: 24px 0;
@@ -381,12 +427,7 @@ body[data-rec="paused"] .notice {
   font-variant-numeric: tabular-nums;
 }
 
-.detail-status {
-  margin: 20px 0 0;
-  color: var(--muted);
-  font-style: italic;
-}
-.detail-status.error { color: var(--danger); font-style: normal; }
+.detail-status { margin: 20px 0 0; }
 
 .transcript {
   display: block;
@@ -462,7 +503,7 @@ label {
   color: var(--muted);
   font-size: .85rem;
 }
-label input, label textarea {
+label input, label textarea, label select {
   display: block;
   width: 100%;
   margin-top: 6px;
@@ -474,7 +515,9 @@ label input, label textarea {
   font-size: 1rem;
 }
 label textarea { resize: vertical; }
-label input:focus, label textarea:focus { outline: none; border-color: var(--accent); }
+label input:focus, label textarea:focus, label select:focus { outline: none; border-color: var(--accent); }
+.confirm label { margin: -8px 0 0; }
+.confirm .help { margin: 10px 0 20px; }
 
 fieldset .row { margin-top: 16px; }
 #storage-info { margin-top: 22px; }

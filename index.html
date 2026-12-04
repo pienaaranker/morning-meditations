@@ -51,6 +51,15 @@
         Add your Gemini key in <button class="link" data-open-settings>settings</button> and your notes will be written out for you.
       </p>
 
+      <p class="notice working" id="working-notice" hidden>
+        Writing out your notes. Keep the app open until it’s done, because your phone pauses it in the background.
+      </p>
+
+      <p class="notice" id="failed-notice" hidden>
+        <span id="failed-count"></span>
+        <button class="link" id="retry-all">Try them all again</button>
+      </p>
+
       <section class="entries" id="entries" aria-label="Journal"></section>
     </section>
 
@@ -75,12 +84,7 @@
         <label>Model
           <input name="model" list="models" spellcheck="false" autocapitalize="off">
         </label>
-        <datalist id="models">
-          <option value="gemini-3.8-flash">
-          <option value="gemini-3.6-flash">
-          <option value="gemini-4-hydrogen">
-          <option value="gemini-3.5-flash-lite">
-        </datalist>
+        <datalist id="models"></datalist>
         <label>Words to listen for
           <textarea name="vocabulary" rows="2" placeholder="Names, places, words Gemini might not know"></textarea>
         </label>
@@ -123,6 +127,20 @@
         <button value="cancel" class="ghost" formnovalidate>Cancel</button>
         <button value="ok" class="primary" id="import-ok">Add to journal</button>
       </footer>
+    </form>
+  </dialog>
+
+  <dialog id="redo" class="confirm" aria-labelledby="redo-title">
+    <form method="dialog">
+      <p id="redo-title">Write this note out again?</p>
+      <label>Model
+        <select id="redo-model"></select>
+      </label>
+      <p class="help" id="redo-help">The new text replaces what’s there now, including your edits.</p>
+      <div class="row end">
+        <button value="cancel" class="ghost">Cancel</button>
+        <button value="ok" class="primary">Transcribe</button>
+      </div>
     </form>
   </dialog>
 

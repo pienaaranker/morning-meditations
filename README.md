@@ -87,9 +87,10 @@ python3 -m http.server 8000   # then open http://localhost:8000
 | File | What it does |
 |---|---|
 | `app.js` | UI, recording flow, transcription and backup queue |
-| `recorder.js` | MediaRecorder with pause, a level meter and a screen wake lock |
+| `recorder.js` | MediaRecorder with pause and a level meter |
+| `wake.js` | Keeps the screen on while recording or transcribing |
 | `import.js` | Reads picked audio files and finds when each was recorded |
-| `gemini.js` | Transcription prompt and the `generateContent` call |
+| `gemini.js` | Transcription prompt, streaming request, uploads and error handling |
 | `github.js` | Markdown + audio backup through the GitHub contents API |
 | `db.js` | IndexedDB storage |
 | `sw.js` | Offline app shell |
@@ -97,6 +98,16 @@ python3 -m http.server 8000   # then open http://localhost:8000
 
 To change the transcription style (e.g. keep "uhm", or add a summary), edit `PROMPT` in `gemini.js`.
 After changing any app file, bump `CACHE` in `sw.js` so installed copies pick it up.
+
+## When transcription fails
+- Progress shows on each note: sending the audio (with %), Gemini listening, then the words
+  arriving live as they're written.
+- Temporary problems (lost connection, Gemini overloaded, rate limits) are retried automatically
+  after 20 s, 1 min, 5 min and 15 min. Anything else shows **Try again**, and *Transcribe again…*
+  in a note lets you pick a different model.
+- The screen stays on while notes are being written out. If the phone still sends the app to
+  the background, that try is not counted as a failure and picks up when you return.
+  (Keeping the screen on from a home-screen app needs iOS 18.4 or later.)
 
 ## Good to know
 - Keep the screen on while recording. The app asks for a wake lock, but some phones stop the
