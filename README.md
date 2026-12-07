@@ -90,6 +90,7 @@ python3 -m http.server 8000   # then open http://localhost:8000
 | `recorder.js` | MediaRecorder with pause and a level meter |
 | `wake.js` | Keeps the screen on while recording or transcribing |
 | `import.js` | Reads picked audio files and finds when each was recorded |
+| `narrate.js` | Reads the coherent version aloud with Gemini TTS |
 | `gemini.js` | Transcription prompt, streaming request, uploads and error handling |
 | `github.js` | Markdown + audio backup through the GitHub contents API |
 | `db.js` | IndexedDB storage |
@@ -106,6 +107,18 @@ thoughts grouped under headings, and any intentions you mentioned. It's written 
 word-for-word text the first time you open the tab, then kept. If you edit the word-for-word
 text afterwards, it offers to update. The coherent version is also saved to GitHub, below the
 transcript in the same Markdown file.
+
+## Hearing it read aloud
+On the **Coherent** tab, **Listen** reads the coherent version aloud with Gemini 3.8 Flash TTS,
+in the voice of a British professor reading from a book in his study. The voice is designed once
+from a description (`NARRATOR_DESCRIPTION` in `narrate.js`) and reused; Gemini keeps designed
+voices for a year. If voice design isn't available on your key, it falls back to the built-in
+*Sadaltager* voice, asked for a British accent.
+
+Each section is read separately, so playback starts after the first one rather than the whole
+reading. The finished reading is saved on the phone with the note, so playing it again costs
+nothing. It isn't backed up to GitHub, because it can always be made again. A few minutes of
+reading is a few MB.
 
 ## When transcription fails
 - Progress shows on each note: sending the audio (with %), Gemini listening, then the words

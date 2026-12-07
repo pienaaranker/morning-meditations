@@ -2,6 +2,7 @@ import * as db from './db.js';
 import { distil, transcribe, DEFAULT_MODEL, MODELS, TranscriptionError } from './gemini.js';
 import * as github from './github.js';
 import { Recorder } from './recorder.js';
+import { narrate, toWav } from './narrate.js';
 import { keepAwake } from './wake.js';
 import { ACCEPT, readFiles } from './import.js';
 import { audioExt, dayKey, dayLabel, escapeHtml, fileStem, fmtClock, fmtDuration, isReadable, longDate, renderMarkdown, shortDate, timeLabel, toLocalInput } from './util.js';
@@ -632,6 +633,7 @@ async function startDistil(entry) {
     ]);
     await db.updateEntry(entry.id, (e) => ({
       coherent: { text, basedOn: entry.transcript, model, createdAt: Date.now() },
+      narration: null, // read from the old text
       rev: (e.rev ?? 0) + 1, // so the backup picks it up
     }));
     distilJobs.delete(entry.id);
@@ -642,7 +644,7 @@ async function startDistil(entry) {
   } finally {
     release();
   }
-  if (current?.id === entry.id) paintCoherent(await db.getEntry(entry.id));
+  if (current?.id === entry.id) await refresh(entry.id);
 }
 
 const quietNote = (text) => `<p class="coherent-note">${escapeHtml(text)}</p>`;
@@ -683,6 +685,7 @@ function paintCoherent(e) {
       <div class="coherent-body">${renderMarkdown(e.coherent.text)}</div>
       <p class="help">Written in English by ${escapeHtml(modelLabel(e.coherent.model))} from the word-for-word text. ${redo('Write it again')}</p>`;
   }
+  paintNarration(); // hidden while a new coherent version is being written
 }
 
 // Streams new words in without touching the Cancel button.
@@ -699,6 +702,232 @@ function paintCoherentText(id) {
     $('#coherent .progress').className = 'progress writing';
     $('#coherent .progress > span').style.width = '100%';
     $('#coherent .progress-label').textContent = `Writing it out · ${wordCount(job.text)} words`;
+  });
+}
+
+// ---------------------------------------------------------------- narration
+
+// One reading at a time. While it's being prepared its sections play as they arrive;
+// once ready it's saved with the note and plays as a single track you can seek through.
+const narration = {
+  id: null,           // the note it belongs to
+  basedOn: null,      // the coherent text it reads
+  audio: new Audio(),
+  url: null,
+  mode: 'parts',      // 'parts' while sections arrive, 'full' for the saved reading
+  parts: [],
+  index: -1,          // section playing in 'parts' mode
+  total: 0,
+  controller: null,   // while preparing
+  error: null,
+  loaded: false,      // a real section or reading is in the player (not the unlock blip)
+  waiting: false,     // reached the end of what's ready so far
+  wantsToPlay: false,
+};
+
+// A moment of silence, played straight from the tap. iPhones only let audio start from a
+// tap, and this keeps the player allowed to continue once the first section arrives.
+const SILENCE = URL.createObjectURL(toWav([new Uint8Array(480)], 24000, 0).blob);
+
+const savedNarration = (e) => (e?.narration?.blob && e.narration.basedOn === e.coherent?.text ? e.narration : null);
+
+function loadAudio(blob) {
+  if (narration.url) URL.revokeObjectURL(narration.url);
+  narration.url = URL.createObjectURL(blob);
+  narration.audio.src = narration.url;
+  narration.loaded = true;
+}
+
+function resetNarration(id = null, basedOn = null) {
+  narration.controller?.abort();
+  narration.audio.pause();
+  Object.assign(narration, {
+    id, basedOn, mode: 'parts', parts: [], index: -1, total: 0, controller: null, error: null, loaded: false, waiting: false, wantsToPlay: false,
+  });
+}
+
+function playPart(i) {
+  narration.index = i;
+  narration.waiting = false;
+  loadAudio(narration.parts[i]);
+  narration.audio.play().catch(() => {});
+}
+
+function loadFull(saved, autoplay) {
+  narration.mode = 'full';
+  loadAudio(saved.blob);
+  narration.wantsToPlay = autoplay;
+  if (autoplay) narration.audio.play().catch(() => {});
+}
+
+function toggleNarration() {
+  const e = current?.entry;
+  if (!e?.coherent) return;
+  const audio = narration.audio;
+  if (narration.id === e.id && narration.wantsToPlay) {
+    narration.wantsToPlay = false;
+    audio.pause();
+    paintNarration();
+    return;
+  }
+  current.audio.pause(); // only one voice at a time
+  if (narration.id !== e.id || narration.basedOn !== e.coherent.text) resetNarration(e.id, e.coherent.text);
+  narration.wantsToPlay = true;
+  narration.error = null;
+
+  const saved = savedNarration(e);
+  if (narration.loaded && !narration.waiting) audio.play().catch(() => {});
+  else if (saved) loadFull(saved, true);
+  else if (narration.parts[narration.index + 1]) playPart(narration.index + 1);
+  else {
+    narration.waiting = true;
+    narration.loaded = false;
+    audio.src = SILENCE;
+    audio.play().catch(() => {});
+    if (!narration.controller) prepareNarration(e);
+  }
+  paintNarration();
+}
+
+async function prepareNarration(entry) {
+  const controller = new AbortController();
+  Object.assign(narration, { controller, mode: 'parts', parts: [], index: -1, total: 0, error: null });
+  const release = keepAwake();
+  paintNarration();
+  try {
+    const full = await Promise.race([
+      narrate(entry.coherent.text, {
+        apiKey: settings.geminiKey,
+        signal: controller.signal,
+        onPart: (blob, i, total) => {
+          if (narration.controller !== controller) return;
+          narration.parts[i] = blob;
+          narration.total = total;
+          if (narration.waiting && narration.wantsToPlay && i === narration.index + 1) playPart(i);
+          paintNarration();
+        },
+      }),
+      new Promise((_, reject) => controller.signal.addEventListener('abort', () => reject(cancelled()), { once: true })),
+    ]);
+    const saved = { blob: full.blob, duration: full.duration, basedOn: entry.coherent.text, createdAt: Date.now() };
+    await db.updateEntry(entry.id, (e) => (e.coherent?.text === entry.coherent.text ? { narration: saved } : {}));
+    if (narration.controller === controller) {
+      narration.controller = null;
+      // Nothing has played yet, so go straight to the whole reading.
+      if (narration.index === -1 && !narration.wantsToPlay) loadFull(saved, false);
+    }
+  } catch (err) {
+    if (narration.controller === controller) {
+      Object.assign(narration, { controller: null, error: err.cancelled ? null : err.message, waiting: false, wantsToPlay: false });
+      if (!err.cancelled) narration.audio.pause();
+    }
+  } finally {
+    release();
+  }
+  if (current?.id === entry.id) refresh(entry.id);
+}
+
+function cancelNarration() {
+  const id = narration.id;
+  resetNarration(id, narration.basedOn);
+  paintNarration();
+}
+
+narration.audio.addEventListener('ended', () => {
+  if (!narration.loaded) return; // the unlock blip
+  if (narration.mode === 'parts') {
+    const next = narration.index + 1;
+    if (narration.parts[next]) { playPart(next); return; }
+    if (narration.controller) {
+      narration.waiting = true;
+      narration.loaded = false;
+    } else {
+      // The last section has played; from now on it's the saved reading.
+      const saved = current?.id === narration.id ? savedNarration(current.entry) : null;
+      if (saved) loadFull(saved, false);
+      else resetNarration(narration.id, narration.basedOn);
+    }
+  } else {
+    narration.wantsToPlay = false;
+    narration.audio.currentTime = 0;
+  }
+  paintNarration();
+});
+for (const type of ['play', 'pause']) narration.audio.addEventListener(type, () => paintNarration());
+narration.audio.addEventListener('timeupdate', () => tickNarration());
+
+function narrationLabel(e) {
+  const mine = narration.id === e.id && narration.basedOn === e.coherent.text;
+  if (mine && narration.error) return `Couldn’t prepare the reading: ${narration.error}`;
+  if (mine && narration.mode === 'parts' && (narration.controller || narration.index >= 0)) {
+    if (narration.waiting && narration.wantsToPlay) return narration.index < 0 ? 'Preparing the reading…' : 'Preparing the next part…';
+    if (narration.index >= 0) return `Part ${narration.index + 1} of ${narration.total}`;
+    return 'Preparing the reading…';
+  }
+  return savedNarration(e) ? null : 'Read aloud by a British narrator';
+}
+
+function paintNarration() {
+  const el = $('#narration');
+  if (!el) return;
+  const e = current?.entry;
+  const show = current?.view === 'coherent' && Boolean(e?.coherent) && !distilJobs.get(e.id)?.controller;
+  el.hidden = !show;
+  if (!show) return;
+
+  const mine = narration.id === e.id && narration.basedOn === e.coherent.text;
+  const playing = mine && narration.wantsToPlay;
+  const label = narrationLabel(e);
+  const saved = savedNarration(e);
+  el.classList.toggle('playing', playing);
+  el.classList.toggle('error', Boolean(mine && narration.error));
+  el.innerHTML = `
+    <button class="play" data-narrate aria-label="${playing ? 'Pause the reading' : 'Play the reading'}">
+      <svg class="icon-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg>
+      <svg class="icon-pause" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="5" width="3.5" height="14" rx="1"/><rect x="13.5" y="5" width="3.5" height="14" rx="1"/></svg>
+    </button>
+    <span class="narration-main">
+      <span class="narration-title">Listen</span>
+      ${label
+        ? `<span class="narration-sub">${escapeHtml(label)}</span>`
+        : `<input type="range" data-narrate-seek min="0" max="${saved.duration.toFixed(2)}" step="0.1" value="0" aria-label="Position in the reading">`}
+    </span>
+    ${label ? '' : `<span class="time" data-narrate-time>0:00 / ${fmtDuration(saved.duration)}</span>`}
+    ${mine && narration.controller ? '<button class="ghost small" data-narrate-cancel>Cancel</button>' : ''}`;
+  tickNarration();
+}
+
+let seeking = false;
+function tickNarration() {
+  const e = current?.entry;
+  const seek = $('#narration [data-narrate-seek]');
+  if (!seek || seeking || !e) return;
+  const mine = narration.id === e.id && narration.mode === 'full' && narration.loaded;
+  const t = mine ? narration.audio.currentTime : 0;
+  seek.value = t;
+  $('#narration [data-narrate-time]').textContent = `${fmtDuration(t)} / ${fmtDuration(savedNarration(e)?.duration)}`;
+}
+
+function wireNarration() {
+  const el = $('#narration');
+  el.addEventListener('click', (ev) => {
+    if (ev.target.closest('[data-narrate]')) toggleNarration();
+    if (ev.target.closest('[data-narrate-cancel]')) cancelNarration();
+  });
+  el.addEventListener('input', (ev) => {
+    if (!ev.target.matches('[data-narrate-seek]')) return;
+    seeking = true;
+    $('#narration [data-narrate-time]').textContent = `${fmtDuration(+ev.target.value)} / ${fmtDuration(current?.entry?.narration?.duration)}`;
+  });
+  el.addEventListener('change', (ev) => {
+    if (!ev.target.matches('[data-narrate-seek]')) return;
+    const e = current?.entry;
+    if (narration.id !== e.id || narration.mode !== 'full') {
+      resetNarration(e.id, e.coherent.text);
+      loadFull(savedNarration(e), false);
+    }
+    narration.audio.currentTime = +ev.target.value;
+    seeking = false;
   });
 }
 
@@ -733,6 +962,7 @@ function detailHtml(e) {
 
     <div class="detail-status" id="detail-status"></div>
     <textarea class="transcript" id="transcript" placeholder="The words will appear here." aria-labelledby="tab-verbatim"></textarea>
+    <div class="narration" id="narration" hidden></div>
     <section class="coherent" id="coherent" role="tabpanel" aria-labelledby="tab-coherent" hidden></section>
 
     <footer class="detail-actions">
@@ -744,6 +974,7 @@ function detailHtml(e) {
 }
 
 function fillDetail(e) {
+  current.entry = e;
   const title = $('#title');
   const text = $('#transcript');
   if (document.activeElement !== title) title.value = e.title || '';
@@ -759,6 +990,7 @@ function fillDetail(e) {
   statusEl.innerHTML = quiet ? '' : statusHtml(e);
   statusEl.hidden = quiet || current?.view === 'coherent';
   if (current?.view === 'coherent') paintCoherent(e);
+  paintNarration();
   statusEl.classList.toggle('error', e.status === 'error' || Boolean(e.audioLost));
   $('#retranscribe').disabled = transcribing;
 
@@ -820,6 +1052,7 @@ async function showDetail(id) {
 
   $('#back').addEventListener('click', () => (history.state?.fromHome ? history.back() : location.assign('#/')));
 
+  wireNarration();
   const tabs = [...document.querySelectorAll('.segmented [data-view]')];
   for (const tab of tabs) {
     tab.addEventListener('click', () => setView(tab.dataset.view));
@@ -904,6 +1137,8 @@ function closeDetail() {
   (current.saveTimer ? saveEdits() : Promise.resolve()).then(processQueue);
   current.audio.pause();
   URL.revokeObjectURL(current.url);
+  narration.wantsToPlay = false;
+  narration.audio.pause(); // a reading still being prepared carries on and is saved
   current = null;
 }
 
@@ -918,7 +1153,11 @@ function wirePlayer(audio, duration) {
   const show = (t) => { time.textContent = `${fmtDuration(t)} / ${fmtDuration(total())}`; };
 
   play.addEventListener('click', () => (audio.paused ? audio.play() : audio.pause()));
-  audio.addEventListener('play', () => { player.classList.add('playing'); play.setAttribute('aria-label', 'Pause'); });
+  audio.addEventListener('play', () => {
+    player.classList.add('playing');
+    play.setAttribute('aria-label', 'Pause');
+    if (narration.wantsToPlay) { narration.wantsToPlay = false; narration.audio.pause(); }
+  });
   audio.addEventListener('pause', () => { player.classList.remove('playing'); play.setAttribute('aria-label', 'Play'); });
   audio.addEventListener('ended', () => { seek.value = 0; show(0); });
   audio.addEventListener('timeupdate', () => {
