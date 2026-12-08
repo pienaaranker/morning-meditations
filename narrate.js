@@ -227,14 +227,23 @@ function splitLong(text, max) {
   return out.map((s) => s.trim()).filter(Boolean);
 }
 
-/** Turns the coherent Markdown into passages to read: one per section, headings read as titles. */
+// Bump when the script changes, so readings saved from an older script are made again.
+export const SCRIPT_VERSION = 2;
+
+/**
+ * Turns the coherent Markdown into passages to read: one per section, headings read as titles.
+ * The "In short:" summary is left out; it's there to glance at, and the reading covers it anyway.
+ */
 export function narrationScript(markdown) {
   const sections = [];
   let current = [];
+  let inSummary = false;
   const flush = () => { if (current.length) sections.push(current.join(' ')); current = []; };
   for (const raw of markdown.split('\n')) {
     const line = raw.trim().replace(/\*\*(.+?)\*\*/g, '$1');
-    if (!line || /^\[.*\]$/.test(line)) continue;
+    if (/^in short\s*:/i.test(line)) inSummary = true;
+    if (!line || /^#/.test(line)) inSummary = false;
+    if (inSummary || !line || /^\[.*\]$/.test(line)) continue;
     const heading = line.match(/^#{1,6}\s+(.*)$/);
     const bullet = line.match(/^[-*•]\s+(.*)$/);
     if (heading) { flush(); current.push(asSentence(heading[1])); }

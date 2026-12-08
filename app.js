@@ -2,7 +2,7 @@ import * as db from './db.js';
 import { distil, transcribe, DEFAULT_MODEL, MODELS, TranscriptionError } from './gemini.js';
 import * as github from './github.js';
 import { Recorder } from './recorder.js';
-import { narrate, toWav } from './narrate.js';
+import { narrate, SCRIPT_VERSION, toWav } from './narrate.js';
 import { keepAwake } from './wake.js';
 import { ACCEPT, readFiles } from './import.js';
 import { audioExt, dayKey, dayLabel, escapeHtml, fileStem, fmtClock, fmtDuration, isReadable, longDate, renderMarkdown, shortDate, timeLabel, toLocalInput } from './util.js';
@@ -726,7 +726,8 @@ const narration = {
 // tap, and this keeps the player allowed to continue once the first section arrives.
 const SILENCE = URL.createObjectURL(toWav([new Uint8Array(480)], 24000, 0).blob);
 
-const savedNarration = (e) => (e?.narration?.blob && e.narration.basedOn === e.coherent?.text ? e.narration : null);
+const savedNarration = (e) => (
+  e?.narration?.blob && e.narration.basedOn === e.coherent?.text && e.narration.script === SCRIPT_VERSION ? e.narration : null);
 
 function loadAudio(blob) {
   if (narration.url) URL.revokeObjectURL(narration.url);
@@ -806,7 +807,7 @@ async function prepareNarration(entry) {
       }),
       new Promise((_, reject) => controller.signal.addEventListener('abort', () => reject(cancelled()), { once: true })),
     ]);
-    const saved = { blob: full.blob, duration: full.duration, basedOn: entry.coherent.text, createdAt: Date.now() };
+    const saved = { blob: full.blob, duration: full.duration, basedOn: entry.coherent.text, script: SCRIPT_VERSION, createdAt: Date.now() };
     await db.updateEntry(entry.id, (e) => (e.coherent?.text === entry.coherent.text ? { narration: saved } : {}));
     if (narration.controller === controller) {
       narration.controller = null;

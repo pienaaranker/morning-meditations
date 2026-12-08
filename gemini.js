@@ -28,10 +28,12 @@ TITLE: <the title>`;
 
 const DISTIL_PROMPT = `Below is the word-for-word transcript of a personal morning journal voice note. The speaker is South African and thinks out loud, moving between Afrikaans and English. They ramble, repeat themselves, lose the thread and circle back.
 
-Write what they are trying to say, in clear, natural English. This is the essence of the note, not a transcript.
-- Begin with one short paragraph that starts with "**In short:**" and captures the heart of it in two or three sentences.
+Write what they are trying to say, in clear, natural English, as the journal entry they would have written had they sat down and written it themselves. This is the essence of the note, not a transcript.
+
+Write it all in the first person, in the speaker's own voice ("I", "me", "my"), so it reads as if they are saying it. Never describe the speaker or the note from the outside: no "the speaker", "he", "she", "they", "the author", "in this note", "the recording" or "reflects on".
+- Begin with one short paragraph that starts with "**In short:**" and captures the heart of it in two or three sentences, also in the first person (for example "**In short:** I'm…").
 - Then set out their thoughts in a sensible order, grouped under short headings that start with "## ".
-- Write in the first person, as the speaker ("I…"), in a warm, plain voice that sounds like them.
+- Use a warm, plain voice that sounds like them.
 - Keep every distinct thought, feeling, worry, decision and question. Leave out repetition, filler and false starts.
 - Translate Afrikaans into English. Keep names of people and places as they said them.
 - Don't add advice, interpretation or anything they didn't say.

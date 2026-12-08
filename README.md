@@ -107,7 +107,8 @@ fixing words Gemini got wrong. Gemini writes the times while transcribing, so no
 before this feature have none until you use *Transcribe again…*. Typing a blank line in a
 paragraph splits it; the new part has no time. The times are kept on the phone only. The **Coherent** tab at
 the top writes out, in plain English, what you were getting at: a short *In short* summary, your
-thoughts grouped under headings, and any intentions you mentioned. It's written from the
+thoughts grouped under headings, and any intentions you mentioned. It reads in your own voice,
+in the first person, as if you'd written the entry yourself. It's written from the
 word-for-word text the first time you open the tab, then kept. If you edit the word-for-word
 text afterwards, it offers to update. The coherent version is also saved to GitHub, below the
 transcript in the same Markdown file.
@@ -117,7 +118,8 @@ On the **Coherent** tab, **Listen** reads the coherent version aloud with Gemini
 in the voice of a British professor reading from a book in his study. The voice is designed once
 from a description (`NARRATOR_DESCRIPTION` in `narrate.js`) and reused; Gemini keeps designed
 voices for a year. If voice design isn't available on your key, it falls back to the built-in
-*Sadaltager* voice, asked for a British accent.
+*Sadaltager* voice, asked for a British accent. The *In short* summary isn't read; the reading
+starts at the first heading.
 
 Each section is read separately, so playback starts after the first one rather than the whole
 reading. The finished reading is saved on the phone with the note, so playing it again costs
