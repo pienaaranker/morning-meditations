@@ -149,6 +149,20 @@
     </form>
   </dialog>
 
+  <dialog id="fix" class="confirm" aria-labelledby="fix-title">
+    <form method="dialog">
+      <p id="fix-title">What did Gemini get wrong?</p>
+      <label>
+        <textarea id="fix-note" rows="5" aria-labelledby="fix-title" placeholder="It’s “Stellenbosch”, not “Stella Bush”. And I’m not worried about work, I’m looking forward to it."></textarea>
+      </label>
+      <p class="help">Gemini corrects the word-for-word text, then updates the coherent version to match.</p>
+      <div class="row end">
+        <button value="cancel" class="ghost" formnovalidate>Cancel</button>
+        <button value="ok" class="primary">Correct it</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="confirm" class="confirm" aria-labelledby="confirm-text">
     <form method="dialog">
       <p id="confirm-text"></p>

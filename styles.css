@@ -377,6 +377,7 @@ body[data-rec="paused"] .notice {
   transition: border-color .2s;
 }
 .detail-top.scrolled { border-bottom-color: var(--line); }
+#fix-btn { flex: none; margin-left: auto; }
 
 .detail-date {
   min-width: 0;

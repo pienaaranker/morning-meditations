@@ -1,5 +1,5 @@
 import * as db from './db.js';
-import { distil, transcribe, DEFAULT_MODEL, MODELS, TranscriptionError } from './gemini.js';
+import { correct, distil, transcribe, DEFAULT_MODEL, MODELS, TranscriptionError } from './gemini.js';
 import * as github from './github.js';
 import { Recorder } from './recorder.js';
 import { narrate, SCRIPT_VERSION, toWav } from './narrate.js';
@@ -530,6 +530,17 @@ function statusText(e) {
 const cancelButton = (id) => `<button class="ghost small" data-cancel="${id}" aria-label="Cancel transcription">Cancel</button>`;
 
 function statusHtml(e) {
+  const fix = fixJobs.get(e.id);
+  if (fix?.controller) {
+    return `
+      <span class="progress listening"><span style="width:0%"></span></span>
+      <span class="progress-label">Correcting the word-for-word text…</span>
+      <button class="ghost small" data-fix-cancel>Cancel</button>`;
+  }
+  if (fix?.error) {
+    return `<span class="status-text">Couldn’t correct it: ${escapeHtml(fix.error)}</span>
+      <span class="status-actions"><button class="ghost small" data-fix-retry>Try again</button></span>`;
+  }
   if (e.status === 'transcribing') return progressHtml(progress.get(e.id) ?? { stage: 'preparing' }) + cancelButton(e.id);
   const text = `<span class="status-text">${escapeHtml(statusText(e))}</span>`;
   if (e.audioLost) return `${text}<span class="status-actions"><button class="ghost small" data-replace="${e.id}">Choose the recording</button></span>`;
@@ -614,8 +625,9 @@ async function ensureCoherent(id) {
   else paintCoherent(e);
 }
 
-async function startDistil(entry) {
-  const job = { controller: new AbortController(), text: '', error: null };
+async function startDistil(entry, revise = null) {
+  // `revise` ({ previous, note }) is kept on the job, so Try again revises rather than starts afresh.
+  const job = { controller: new AbortController(), text: '', error: null, revise };
   distilJobs.set(entry.id, job);
   paintCoherent(entry);
   const release = keepAwake();
@@ -623,7 +635,7 @@ async function startDistil(entry) {
   try {
     const text = await Promise.race([
       distil({
-        transcript: entry.transcript, apiKey: settings.geminiKey, model, signal: job.controller.signal,
+        transcript: entry.transcript, ...revise, apiKey: settings.geminiKey, model, signal: job.controller.signal,
         onText: (t) => { job.text = t; paintCoherentText(entry.id); },
       }),
       new Promise((_, reject) => job.controller.signal.addEventListener('abort', () => reject(cancelled()), { once: true })),
@@ -700,6 +712,81 @@ function paintCoherentText(id) {
     $('#coherent .progress > span').style.width = '100%';
     $('#coherent .progress-label').textContent = `Writing it out · ${wordCount(job.text)} words`;
   });
+}
+
+// ---------------------------------------------------------------- correcting with Gemini
+
+// Corrections being made right now, by note id: { controller, note, error }.
+const fixJobs = new Map();
+// What you wrote in the Correct dialog, by note id, until it has been used.
+const fixDrafts = new Map();
+
+const canFix = (e) => canDistil(e) && !fixJobs.get(e.id)?.controller;
+
+/** Asks what Gemini got wrong. Resolves to the explanation, or null. */
+function askFix(id) {
+  const dlg = $('#fix');
+  const note = $('#fix-note');
+  note.value = fixDrafts.get(id) ?? '';
+  dlg.returnValue = '';
+  dlg.showModal();
+  return new Promise((resolve) => dlg.addEventListener('close', () => {
+    fixDrafts.set(id, note.value);
+    resolve(dlg.returnValue === 'ok' && note.value.trim() ? note.value.trim() : null);
+  }, { once: true }));
+}
+
+/**
+ * Corrects the word-for-word text as you explain, then revises the coherent version (if there
+ * is one) with the same explanation, so a note about either one fixes both.
+ */
+async function startFix(id, note) {
+  if (current?.id === id && current.saveTimer) await saveEdits();
+  const entry = await db.getEntry(id);
+  if (!entry || !canFix(entry)) return;
+  const job = { controller: new AbortController(), note, error: null };
+  fixJobs.set(id, job);
+  // The text can't be edited meanwhile, and the corrected text only shows once it isn't focused.
+  if (current?.id === id && $('#transcript').contains(document.activeElement)) document.activeElement.blur();
+  await refresh(id);
+  const release = keepAwake();
+  let updated = null;
+  let applied = false;
+  try {
+    const fixed = await Promise.race([
+      correct({ transcript: entry.transcript, times: entry.times, note, apiKey: settings.geminiKey, model: settings.model, signal: job.controller.signal }),
+      new Promise((_, reject) => job.controller.signal.addEventListener('abort', () => reject(cancelled()), { once: true })),
+    ]);
+    // Only if the text is still the one that was corrected.
+    updated = await db.updateEntry(id, (e) => {
+      if (e.transcript !== entry.transcript) return {};
+      applied = true;
+      if (fixed.transcript === e.transcript) return {};
+      // If Gemini dropped the times but kept the paragraphs, the old times still fit.
+      const times = fixed.times ?? (transcriptRows(fixed.transcript).length === e.times?.length ? e.times : null);
+      return { transcript: fixed.transcript, times, rev: (e.rev ?? 0) + 1 };
+    });
+    fixJobs.delete(id);
+    fixDrafts.delete(id);
+  } catch (err) {
+    if (err.cancelled) fixJobs.delete(id);
+    else Object.assign(job, { controller: null, error: err.message });
+  } finally {
+    release();
+  }
+  await refresh(id);
+  if (!applied) return;
+
+  const changed = updated.transcript !== entry.transcript;
+  if (updated.coherent && canDistil(updated)) {
+    startDistil(updated, { previous: updated.coherent.text, note });
+    if (current?.id === id && current.view !== 'coherent') {
+      toast(changed ? 'Corrected. The coherent version is being updated too.' : 'The word-for-word text was right, so only the coherent version is being updated.');
+    }
+  } else {
+    toast(changed ? 'Corrected.' : 'Gemini didn’t find anything to change in the word-for-word text.');
+    processQueue();
+  }
 }
 
 // ---------------------------------------------------------------- narration
@@ -940,6 +1027,7 @@ function detailHtml(e) {
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>
       </button>
       <p class="detail-date">${escapeHtml(shortDate(e.createdAt))} · ${timeLabel(e.createdAt)}</p>
+      <button class="ghost small" id="fix-btn">Correct…</button>
     </header>
 
     <div class="segmented" role="tablist" aria-label="How to show this note">
@@ -982,16 +1070,18 @@ function fillDetail(e) {
     const live = transcribing ? progress.get(e.id) : null;
     paintTranscript(live ? live.text ?? '' : e.transcript || '', live ? live.times : e.times, { resizeAll: true });
   }
-  for (const area of document.querySelectorAll('#transcript textarea')) area.readOnly = transcribing;
+  const fixing = Boolean(fixJobs.get(e.id)?.controller);
+  for (const area of document.querySelectorAll('#transcript textarea')) area.readOnly = transcribing || fixing;
+  $('#fix-btn').disabled = !canFix(e);
 
   const statusEl = $('#detail-status');
-  const quiet = e.status === 'done' && !e.audioLost;
+  const quiet = e.status === 'done' && !e.audioLost && !fixJobs.has(e.id);
   statusEl.innerHTML = quiet ? '' : statusHtml(e);
-  statusEl.hidden = quiet || current?.view === 'coherent';
+  statusEl.hidden = quiet || (current?.view === 'coherent' && !fixJobs.has(e.id));
   if (current?.view === 'coherent') paintCoherent(e);
   paintNarration();
   statusEl.classList.toggle('error', e.status === 'error' || Boolean(e.audioLost));
-  $('#retranscribe').disabled = transcribing;
+  $('#retranscribe').disabled = transcribing || fixing;
 
   const cfg = githubConfig();
   const by = e.model && e.status === 'done' ? `Written out by ${modelLabel(e.model)}. ` : '';
@@ -1126,7 +1216,7 @@ async function showDetail(id) {
     if (ev.target.closest('[data-distil]')) {
       if (current?.saveTimer) await saveEdits();
       const entry = await db.getEntry(id);
-      if (entry && canDistil(entry)) startDistil(entry);
+      if (entry && canDistil(entry)) startDistil(entry, distilJobs.get(id)?.revise);
     }
   });
 
@@ -1163,7 +1253,22 @@ async function showDetail(id) {
     processQueue();
   });
 
+  const fix = async (draft) => {
+    if (!settings.geminiKey) { toast('Add your Gemini key in settings first.'); openSettings(); return; }
+    if (draft !== undefined) fixDrafts.set(id, draft);
+    const note = await askFix(id);
+    if (note) startFix(id, note);
+  };
+  $('#fix-btn').addEventListener('click', () => fix());
+
   $('#detail-status').addEventListener('click', (ev) => {
+    if (ev.target.closest('[data-fix-cancel]')) fixJobs.get(id)?.controller?.abort();
+    if (ev.target.closest('[data-fix-retry]')) {
+      const { note } = fixJobs.get(id) ?? {};
+      fixJobs.delete(id);
+      refresh(id);
+      fix(note);
+    }
     if (ev.target.closest('[data-retry]')) retryEntry(id);
     if (ev.target.closest('[data-cancel]')) cancelEntry(id);
     if (ev.target.closest('[data-replace]')) chooseReplacement(id);

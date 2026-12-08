@@ -91,7 +91,7 @@ python3 -m http.server 8000   # then open http://localhost:8000
 | `wake.js` | Keeps the screen on while recording or transcribing |
 | `import.js` | Reads picked audio files and finds when each was recorded |
 | `narrate.js` | Reads the coherent version aloud with Gemini TTS |
-| `gemini.js` | Transcription prompt, streaming request, uploads and error handling |
+| `gemini.js` | Prompts for transcribing, the coherent version and corrections; streaming requests, uploads and error handling |
 | `github.js` | Markdown + audio backup through the GitHub contents API |
 | `db.js` | IndexedDB storage |
 | `sw.js` | Offline app shell |
@@ -112,6 +112,16 @@ in the first person and present tense, as you'd have sounded speaking in clear s
 word-for-word text the first time you open the tab, then kept. If you edit the word-for-word
 text afterwards, it offers to update. The coherent version is also saved to GitHub, below the
 transcript in the same Markdown file.
+
+## Correcting mistakes
+You can fix words by hand in the word-for-word text, or tap **Correct…** at the top of a note
+and tell Gemini what it got wrong, in your own words: *"It's Stellenbosch, not Stella Bush"*, or
+*"I'm not worried about work, I'm looking forward to it"*. Gemini corrects the word-for-word text
+(every place the same mistake was made, keeping the paragraph times), then rewrites the coherent
+version with the same explanation, keeping the rest as it was. If what you say is only about the
+coherent version, the word-for-word text is left alone. Gemini works from the text, not the
+recording, so say what you actually said. The prompts are `CORRECT_PROMPT` and `REVISE_PROMPT` in
+`gemini.js`.
 
 ## Hearing it read aloud
 On the **Coherent** tab, **Listen** reads the coherent version aloud with Gemini 3.8 Flash TTS,

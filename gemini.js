@@ -42,6 +42,18 @@ Never report or narrate the note itself, as if looking back on it: no "I started
 
 Use only "## " headings, paragraphs, "- " bullets and occasional **bold**. Don't add a title.`;
 
+const CORRECT_PROMPT = `Below is the word-for-word transcript of a personal morning journal voice note, in Afrikaans and English, written out from the recording by speech recognition. The speaker has read it and explains what was got wrong.
+
+Correct the transcript as the speaker explains. Fix every place the same mistake was made, such as a misheard name wherever it comes up. Change nothing else: don't tidy, rephrase, translate or correct anything they didn't point out.
+Keep the paragraphs as they are, and keep the time in square brackets at the start of each one, like [1:23], exactly as given.
+The speaker may only be talking about the coherent version, an English rewrite made from this transcript. If nothing they say means the transcript itself is wrong, return it unchanged.
+
+Write only the transcript, with no heading, comment or quotation marks around it.`;
+
+const REVISE_PROMPT = `You wrote the coherent version below from an earlier copy of the transcript. The speaker has since explained what was wrong, and the transcript above has been corrected to match.
+
+Write the coherent version again, following all the rules above. Fix what the speaker points out, and anything the corrections to the transcript change. Keep the rest as it was.`;
+
 export class TranscriptionError extends Error {
   constructor(message, { transient = false, retryAfter, cancelled = false } = {}) {
     super(message);
@@ -196,6 +208,18 @@ function unstamp(text) {
   };
 }
 
+/** The transcript with each paragraph's time in front of it, as `unstamp` reads it back. */
+function stamp(transcript, times) {
+  const two = (n) => String(n).padStart(2, '0');
+  const label = (t) => {
+    const s = Math.round(t);
+    return s >= 3600 ? `${Math.floor(s / 3600)}:${two(Math.floor(s / 60) % 60)}:${two(s % 60)}` : `${Math.floor(s / 60)}:${two(s % 60)}`;
+  };
+  const paras = transcript.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
+  if (times?.length !== paras.length) return paras.join('\n\n');
+  return paras.map((p, i) => (times[i] === null ? p : `[${label(times[i])}] ${p}`)).join('\n\n');
+}
+
 function parseReply(text) {
   const match = text.match(/(?:^|\n)[ \t*_#]*TITLE[ \t*_]*:[ \t]*(.*?)[ \t*_]*$/i);
   if (!match) return { title: '', ...unstamp(text) };
@@ -327,14 +351,34 @@ export async function transcribe({ blob, mimeType, apiKey, model, vocabulary, ca
 }
 
 /**
- * Turns a word-for-word transcript into a coherent English account of what was meant.
- * `onText` receives the text as it is written. Aborting `signal` stops it.
+ * Corrects a transcript as the speaker explains in `note`, keeping each paragraph's time.
+ * Resolves to { transcript, times }. Aborting `signal` stops it.
  */
-export async function distil({ transcript, apiKey, model, onText = () => {}, signal }) {
+export async function correct({ transcript, times, note, apiKey, model, signal }) {
   const { text, finish } = await streamText({
     apiKey,
     model: model || DEFAULT_MODEL,
-    parts: [{ text: `${DISTIL_PROMPT}\n\nTranscript:\n"""\n${transcript}\n"""` }],
+    parts: [{ text: `${CORRECT_PROMPT}\n\nWhat the speaker says was wrong:\n"""\n${note}\n"""\n\nTranscript:\n"""\n${stamp(transcript, times)}\n"""` }],
+    signal,
+  });
+  // Better to change nothing than to save a transcript with its end missing.
+  if (finish === 'MAX_TOKENS') throw new TranscriptionError('The corrected text was cut short, so nothing was changed');
+  return unstamp(text.replace(/^\s*"""[ \t]*\n?|\n?[ \t]*"""\s*$/g, ''));
+}
+
+/**
+ * Turns a word-for-word transcript into a coherent English account of what was meant.
+ * With `previous` and `note`, revises an earlier coherent version as the speaker explains instead.
+ * `onText` receives the text as it is written. Aborting `signal` stops it.
+ */
+export async function distil({ transcript, previous, note, apiKey, model, onText = () => {}, signal }) {
+  const revise = previous && note
+    ? `\n\n${REVISE_PROMPT}\n\nWhat the speaker says was wrong:\n"""\n${note}\n"""\n\nThe earlier coherent version:\n"""\n${previous}\n"""`
+    : '';
+  const { text, finish } = await streamText({
+    apiKey,
+    model: model || DEFAULT_MODEL,
+    parts: [{ text: `${DISTIL_PROMPT}\n\nTranscript:\n"""\n${transcript}\n"""${revise}` }],
     onProgress: (p) => { if (p.stage === 'writing') onText(p.text); },
     signal,
   });
