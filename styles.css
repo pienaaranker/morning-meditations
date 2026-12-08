@@ -515,19 +515,47 @@ body[data-rec="paused"] .notice {
 .detail-status { margin: 20px 0 0; }
 
 .transcript {
-  display: block;
-  width: 100%;
+  display: grid;
+  align-content: start;
+  gap: 1.1rem;
   min-height: 40vh;
   margin: 20px 0 0;
+  font: 1.12rem/1.75 var(--serif);
+}
+
+.para { display: grid; grid-template-columns: 1fr; column-gap: 10px; }
+.transcript.stamped .para { grid-template-columns: 2.6rem 1fr; }
+
+.para textarea {
+  grid-column: -2;
+  display: block;
+  width: 100%;
   padding: 0;
   border: 0;
   background: none;
   resize: none;
   overflow: hidden;
-  font: 1.12rem/1.75 var(--serif);
+  font: inherit;
 }
-.transcript:focus { outline: none; }
-.transcript::placeholder { color: var(--faint); font-style: italic; }
+.para textarea:focus { outline: none; }
+.para textarea::placeholder { color: var(--faint); font-style: italic; }
+
+/* The same height as the paragraph's first line, so the time sits beside it. */
+.stamp {
+  align-self: start;
+  height: 1.96rem;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: .78rem/1 var(--sans);
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+  text-decoration: underline dotted var(--faint);
+  text-underline-offset: 3px;
+}
+.stamp:hover, .para.now .stamp { color: var(--accent); text-decoration-color: currentColor; }
+.para.now .stamp { font-weight: 600; }
 
 .detail-actions {
   display: flex;

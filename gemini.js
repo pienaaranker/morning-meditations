@@ -19,7 +19,7 @@ const STALL_MS = 3 * 60 * 1000;
 const PROMPT = `This is a personal morning journal voice note. The speaker is South African and moves freely between Afrikaans and English, often within a single sentence.
 
 Transcribe it word for word, in the language each part was spoken. Never translate. Use correct Afrikaans spelling and diacritics (ê, ë, ô, û, 'n) and correct English spelling.
-Add natural punctuation and start a new paragraph at pauses or changes of topic. Leave out filler sounds like "uhm" and "uh", but keep every real word, including repetitions that carry meaning.
+Add natural punctuation and start a new paragraph at pauses or changes of topic, keeping paragraphs to a few sentences. Begin every paragraph with the time in the recording where it starts, in square brackets, like [0:00] or [12:34]. Leave out filler sounds like "uhm" and "uh", but keep every real word, including repetitions that carry meaning.
 Write [onhoorbaar] for anything you cannot make out. If there is no speech at all, write [stilte].
 
 Write the transcript as plain text, with no heading, labels or formatting.
@@ -156,10 +156,47 @@ function liveText(text) {
   return last && ('TITLE:'.startsWith(last) || last.startsWith('TITLE:')) ? text.slice(0, Math.max(cut, 0)) : text;
 }
 
+// A paragraph's start time as the prompt asks for it: [m:ss], or [h:mm:ss] for long notes.
+const STAMP = /\[(?:(\d+):)?(\d{1,3}):(\d{2})(?:\.\d+)?\]/;
+const LEADING_STAMP = new RegExp(`^\\s*${STAMP.source}\\s*`);
+const INLINE_STAMP = new RegExp(`[ \\t]*(${STAMP.source})`, 'g');
+
+/**
+ * Takes the time stamps out of a transcript. Returns { transcript, times }, where
+ * `times[i]` is when the i-th paragraph starts in seconds (or null), and `times` is null
+ * if there were no stamps at all.
+ */
+function unstamp(text) {
+  const paras = [];
+  let fresh = true;
+  // A stamp in the middle of a line still starts a new paragraph.
+  for (const raw of text.replace(INLINE_STAMP, '\n$1').split('\n')) {
+    const m = raw.match(LEADING_STAMP);
+    const line = (m ? raw.slice(m[0].length) : raw).trim();
+    if (m) {
+      paras.push({ at: (+(m[1] ?? 0) * 60 + +m[2]) * 60 + +m[3], text: line });
+    } else if (!line) {
+      fresh = true;
+      continue;
+    } else if (fresh || !paras.length) {
+      paras.push({ at: null, text: line });
+    } else {
+      const last = paras[paras.length - 1];
+      last.text += last.text ? `\n${line}` : line;
+    }
+    fresh = false;
+  }
+  const kept = paras.filter((p) => p.text);
+  return {
+    transcript: kept.map((p) => p.text).join('\n\n'),
+    times: kept.some((p) => p.at !== null) ? kept.map((p) => p.at) : null,
+  };
+}
+
 function parseReply(text) {
   const match = text.match(/(?:^|\n)[ \t*_#]*TITLE[ \t*_]*:[ \t]*(.*?)[ \t*_]*$/i);
-  if (!match) return { title: '', transcript: text.trim() };
-  return { title: match[1].replace(/^["“']|["”']$/g, '').trim(), transcript: text.slice(0, match.index).trim() };
+  if (!match) return { title: '', ...unstamp(text) };
+  return { title: match[1].replace(/^["“']|["”']$/g, '').trim(), ...unstamp(text.slice(0, match.index)) };
 }
 
 // Models that turned down a thinking level, so later notes don't ask twice.
@@ -227,7 +264,8 @@ async function streamText({ apiKey, model, parts, onProgress = () => {}, signal,
 }
 
 /**
- * Transcribes a recording. `onProgress` receives { stage: 'preparing' | 'upload' | 'listening' | 'writing', ... }.
+ * Transcribes a recording, resolving to { title, transcript, times } (see `unstamp`).
+ * `onProgress` receives { stage: 'preparing' | 'upload' | 'listening' | 'writing', ... }.
  * Large files are uploaded once and reused on retries via `cachedFile` / `onFileUploaded`.
  * Aborting `signal` stops it, rejecting with an error whose `cancelled` is true.
  */
@@ -262,11 +300,18 @@ export async function transcribe({ blob, mimeType, apiKey, model, vocabulary, ca
       parts: [audio, { text: prompt }],
       // Transcribing needs little reasoning, and thinking slows long notes down a lot.
       thinkingLevel: 'low',
-      onProgress: (p) => onProgress(p.stage === 'writing' ? { ...p, text: liveText(p.text) } : p),
+      onProgress: (p) => {
+        if (p.stage !== 'writing') { onProgress(p); return; }
+        const { transcript, times } = unstamp(liveText(p.text));
+        onProgress({ ...p, text: transcript, times });
+      },
       signal,
     });
     const reply = parseReply(text);
-    if (finish === 'MAX_TOKENS') reply.transcript += '\n\n[The transcript was cut short here.]';
+    if (finish === 'MAX_TOKENS') {
+      reply.transcript += '\n\n[The transcript was cut short here.]';
+      reply.times?.push(null);
+    }
     return reply;
   } catch (err) {
     // A previously uploaded file may have expired or been removed; upload afresh next time.

@@ -101,7 +101,11 @@ To change the transcription style (e.g. keep "uhm", or add a summary), edit `PRO
 After changing any app file, bump `CACHE` in `sw.js` so installed copies pick it up.
 
 ## Word for word, or coherent
-Each note opens on the **word-for-word** transcript, which you can edit. The **Coherent** tab at
+Each note opens on the **word-for-word** transcript, which you can edit. Each paragraph has the
+time it starts in the recording beside it; tap the time to hear that part, which helps when
+fixing words Gemini got wrong. Gemini writes the times while transcribing, so notes written out
+before this feature have none until you use *Transcribe again…*. Typing a blank line in a
+paragraph splits it; the new part has no time. The times are kept on the phone only. The **Coherent** tab at
 the top writes out, in plain English, what you were getting at: a short *In short* summary, your
 thoughts grouped under headings, and any intentions you mentioned. It's written from the
 word-for-word text the first time you open the tab, then kept. If you edit the word-for-word

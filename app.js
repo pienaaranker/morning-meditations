@@ -371,7 +371,7 @@ async function runTranscription(entry) {
   let interrupted = false;
   try {
     // Racing against the abort means Cancel always frees the queue, even if a step inside hangs.
-    const { title, transcript } = await Promise.race([
+    const { title, transcript, times } = await Promise.race([
       transcribe({
         signal: controller.signal,
         blob: claimed.audio, mimeType: claimed.mimeType, apiKey: settings.geminiKey, model, vocabulary: settings.vocabulary,
@@ -382,7 +382,7 @@ async function runTranscription(entry) {
       new Promise((_, reject) => controller.signal.addEventListener('abort', () => reject(cancelled()), { once: true })),
     ]);
     patch = (e) => ({
-      status: 'done', title, transcript, error: null, attempts: 0, retryAt: null, modelOverride: null,
+      status: 'done', title, transcript, times, error: null, attempts: 0, retryAt: null, modelOverride: null,
       model, transcribedAt: Date.now(), rev: (e.rev ?? 0) + 1,
     });
   } catch (err) {
@@ -506,11 +506,7 @@ function paintProgress() {
     updateProgress(document.querySelector(`.entry[data-id="${id}"] .entry-status`), p);
     if (current?.id === id) {
       updateProgress($('#detail-status'), p);
-      if (p.stage === 'writing') {
-        const text = $('#transcript');
-        text.value = p.text;
-        autosize(text);
-      }
+      if (p.stage === 'writing') paintTranscript(p.text, p.times, { readOnly: true });
     }
   }
 }
@@ -604,6 +600,7 @@ function setView(view) {
     tab.tabIndex = on ? 0 : -1;
   }
   $('#transcript').hidden = view !== 'verbatim';
+  if (view === 'verbatim') for (const area of document.querySelectorAll('#transcript textarea')) autosize(area);
   $('#coherent').hidden = view !== 'coherent';
   refresh(current.id);
   if (view === 'coherent') ensureCoherent(current.id);
@@ -961,7 +958,7 @@ function detailHtml(e) {
     </div>
 
     <div class="detail-status" id="detail-status"></div>
-    <textarea class="transcript" id="transcript" placeholder="The words will appear here." aria-labelledby="tab-verbatim"></textarea>
+    <div class="transcript" id="transcript" role="tabpanel" aria-labelledby="tab-verbatim"></div>
     <div class="narration" id="narration" hidden></div>
     <section class="coherent" id="coherent" role="tabpanel" aria-labelledby="tab-coherent" hidden></section>
 
@@ -976,14 +973,13 @@ function detailHtml(e) {
 function fillDetail(e) {
   current.entry = e;
   const title = $('#title');
-  const text = $('#transcript');
   if (document.activeElement !== title) title.value = e.title || '';
   const transcribing = e.status === 'transcribing';
-  if (document.activeElement !== text) {
-    text.value = transcribing ? (progress.get(e.id)?.text ?? '') : e.transcript || '';
-    autosize(text);
+  if (!$('#transcript').contains(document.activeElement)) {
+    const live = transcribing ? progress.get(e.id) : null;
+    paintTranscript(live ? live.text ?? '' : e.transcript || '', live ? live.times : e.times, { resizeAll: true });
   }
-  text.readOnly = transcribing;
+  for (const area of document.querySelectorAll('#transcript textarea')) area.readOnly = transcribing;
 
   const statusEl = $('#detail-status');
   const quiet = e.status === 'done' && !e.audioLost;
@@ -1028,6 +1024,65 @@ function chooseModel(entry) {
 function autosize(el) {
   el.style.height = 'auto';
   el.style.height = `${el.scrollHeight + 2}px`;
+}
+
+// The word-for-word text is shown a paragraph at a time, each beside the time it starts in the
+// recording. The times are kept in `entry.times`, one per paragraph of `entry.transcript`.
+
+/** The paragraphs of a transcript with their start times, or none if the times no longer line up. */
+function transcriptRows(text, times) {
+  const paras = text.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
+  const aligned = times?.length === paras.length;
+  return paras.length ? paras.map((p, i) => ({ text: p, at: aligned ? times[i] : null })) : [{ text: '', at: null }];
+}
+
+/** Updates the paragraphs in place, so streaming text doesn't rebuild them on every word. */
+function paintTranscript(text, times, { readOnly = false, resizeAll = false } = {}) {
+  const box = $('#transcript');
+  const rows = transcriptRows(text, times);
+  while (box.children.length > rows.length) box.lastElementChild.remove();
+  while (box.children.length < rows.length) {
+    box.insertAdjacentHTML('beforeend', '<div class="para"><button class="stamp" type="button"></button><textarea rows="1"></textarea></div>');
+  }
+  box.classList.toggle('stamped', rows.some((r) => r.at !== null));
+  rows.forEach((r, i) => {
+    const row = box.children[i];
+    const [stamp, area] = row.children;
+    row.dataset.at = r.at ?? '';
+    stamp.hidden = r.at === null;
+    stamp.textContent = r.at === null ? '' : fmtDuration(r.at);
+    stamp.setAttribute('aria-label', `Play from ${fmtDuration(r.at)}`);
+    area.placeholder = i === 0 ? 'The words will appear here.' : '';
+    area.setAttribute('aria-label', `Paragraph ${i + 1}`);
+    area.readOnly = readOnly;
+    if (area.value !== r.text) area.value = r.text;
+    else if (!resizeAll) return;
+    autosize(area);
+  });
+}
+
+/** Reads the paragraphs back. A blank line typed inside one splits it; the new part has no time. */
+function readTranscript() {
+  const paras = [];
+  for (const row of $('#transcript').querySelectorAll('.para')) {
+    const at = row.dataset.at === '' ? null : +row.dataset.at;
+    const parts = row.querySelector('textarea').value.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
+    parts.forEach((text, i) => paras.push({ text, at: i === 0 ? at : null }));
+  }
+  return {
+    transcript: paras.map((p) => p.text).join('\n\n'),
+    times: paras.some((p) => p.at !== null) ? paras.map((p) => p.at) : null,
+  };
+}
+
+/** Marks the paragraph being played. */
+function markPlaying(t) {
+  let now = null;
+  for (const row of document.querySelectorAll('#transcript .para')) {
+    if (row.dataset.at !== '' && +row.dataset.at <= t + 0.25) now = row;
+  }
+  for (const row of document.querySelectorAll('#transcript .para.now')) if (row !== now) row.classList.remove('now');
+  now?.classList.add('now');
 }
 
 async function showDetail(id) {
@@ -1078,6 +1133,20 @@ async function showDetail(id) {
   };
   $('#title').addEventListener('input', scheduleSave);
   $('#transcript').addEventListener('input', (ev) => { autosize(ev.target); scheduleSave(); });
+  $('#transcript').addEventListener('click', (ev) => {
+    const stamp = ev.target.closest('.stamp');
+    if (stamp) {
+      audio.currentTime = +stamp.parentElement.dataset.at;
+      audio.play();
+      return;
+    }
+    // Tapping the space below the text carries on at the end, as one long text box would.
+    const last = ev.currentTarget.querySelector('.para:last-child textarea');
+    if (ev.target === ev.currentTarget && ev.clientY > last.getBoundingClientRect().bottom) {
+      last.focus();
+      last.setSelectionRange(last.value.length, last.value.length);
+    }
+  });
   $('#title').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') ev.target.blur(); });
 
   $('#retranscribe').addEventListener('click', async () => {
@@ -1119,13 +1188,14 @@ async function saveEdits() {
   if (!current) return;
   clearTimeout(current.saveTimer);
   current.saveTimer = null;
-  const title = $('#title')?.value.trim() ?? '';
-  const transcript = $('#transcript')?.value ?? '';
+  if (!$('#transcript')) return;
+  const title = $('#title').value.trim();
+  const { transcript, times } = readTranscript();
   const id = current.id;
   const entry = await db.getEntry(id);
-  if (!entry || (entry.title === title && entry.transcript === transcript)) return;
+  if (!entry || (entry.title === title && entry.transcript === transcript && String(entry.times ?? '') === String(times ?? ''))) return;
   await db.updateEntry(id, (e) => ({
-    title, transcript, rev: (e.rev ?? 0) + 1,
+    title, transcript, times, rev: (e.rev ?? 0) + 1,
     ...(e.status !== 'done' && transcript.trim() && { status: 'done', error: null }),
   }));
 }
@@ -1159,8 +1229,9 @@ function wirePlayer(audio, duration) {
     if (narration.wantsToPlay) { narration.wantsToPlay = false; narration.audio.pause(); }
   });
   audio.addEventListener('pause', () => { player.classList.remove('playing'); play.setAttribute('aria-label', 'Play'); });
-  audio.addEventListener('ended', () => { seek.value = 0; show(0); });
+  audio.addEventListener('ended', () => { seek.value = 0; show(0); markPlaying(-1); });
   audio.addEventListener('timeupdate', () => {
+    markPlaying(audio.currentTime);
     if (dragging) return;
     seek.max = total();
     seek.value = audio.currentTime;

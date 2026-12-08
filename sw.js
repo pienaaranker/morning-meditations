@@ -1,7 +1,7 @@
 // Serves the app shell from cache so it opens instantly and offline, and refreshes
 // the cache in the background so updates arrive on the next launch.
 // Requests to Gemini and GitHub are cross-origin and pass straight through.
-const CACHE = 'mornings-v10';
+const CACHE = 'mornings-v11';
 const SHELL = [
   './', 'index.html', 'styles.css', 'app.js', 'db.js', 'util.js', 'gemini.js', 'github.js', 'recorder.js', 'import.js', 'wake.js', 'narrate.js',
   'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png',
