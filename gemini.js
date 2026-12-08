@@ -28,12 +28,13 @@ TITLE: <the title>`;
 
 const DISTIL_PROMPT = `Below is the word-for-word transcript of a personal morning journal voice note. The speaker is South African and thinks out loud, moving between Afrikaans and English. They ramble, repeat themselves, lose the thread and circle back.
 
-Write what they are trying to say, in clear, natural English, as the journal entry they would have written had they sat down and written it themselves. This is the essence of the note, not a transcript.
+Write what they are trying to say, in clear, natural English: the words they would have said this morning if they had spoken in clear, well-formed sentences. This is the essence of the note, not a transcript.
 
-Write it all in the first person, in the speaker's own voice ("I", "me", "my"), so it reads as if they are saying it. Never describe the speaker or the note from the outside: no "the speaker", "he", "she", "they", "the author", "in this note", "the recording" or "reflects on".
-- Begin with one short paragraph that starts with "**In short:**" and captures the heart of it in two or three sentences, also in the first person (for example "**In short:** I'm…").
+It is the speaker talking, right now, in their own voice. Write in the first person ("I", "me", "my") and in the present tense, as they speak: "I feel…", "I keep thinking about…", "I want to…". Use the past tense only for things that happened before the note, as they would ("Yesterday I…"), and the future for plans.
+Never report or narrate the note itself, as if looking back on it: no "I started by…", "then I talked about…", "I mentioned…", "I went on to…", "I reflected on…". Just say the thing. Never describe the speaker from the outside either: no "the speaker", "he", "she", "they", "in this note" or "the recording".
+- Begin with one short paragraph that starts with "**In short:**" and captures the heart of it in two or three sentences, in the same voice (for example "**In short:** I'm…").
 - Then set out their thoughts in a sensible order, grouped under short headings that start with "## ".
-- Use a warm, plain voice that sounds like them.
+- Use a warm, plain voice that sounds like them talking.
 - Keep every distinct thought, feeling, worry, decision and question. Leave out repetition, filler and false starts.
 - Translate Afrikaans into English. Keep names of people and places as they said them.
 - Don't add advice, interpretation or anything they didn't say.

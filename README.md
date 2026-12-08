@@ -107,8 +107,8 @@ fixing words Gemini got wrong. Gemini writes the times while transcribing, so no
 before this feature have none until you use *Transcribe again…*. Typing a blank line in a
 paragraph splits it; the new part has no time. The times are kept on the phone only. The **Coherent** tab at
 the top writes out, in plain English, what you were getting at: a short *In short* summary, your
-thoughts grouped under headings, and any intentions you mentioned. It reads in your own voice,
-in the first person, as if you'd written the entry yourself. It's written from the
+thoughts grouped under headings, and any intentions you mentioned. It reads as you talking,
+in the first person and present tense, as you'd have sounded speaking in clear sentences. It's written from the
 word-for-word text the first time you open the tab, then kept. If you edit the word-for-word
 text afterwards, it offers to update. The coherent version is also saved to GitHub, below the
 transcript in the same Markdown file.
