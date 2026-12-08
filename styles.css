@@ -657,7 +657,19 @@ label input:focus, label textarea:focus, label select:focus { outline: none; bor
 fieldset .row { margin-top: 16px; }
 #storage-info { margin-top: 22px; }
 
-.sheet-foot { display: flex; justify-content: flex-end; margin-top: 22px; }
+/* Stays at the bottom of a long sheet, so Save is always in reach. The negative margins
+   reach over the form's padding to the sheet's edges. */
+.sheet-foot {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  display: flex;
+  justify-content: flex-end;
+  margin: 22px -22px -22px;
+  padding: 14px 22px 22px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
 
 #import form { padding: 8px 22px 22px; }
 #import .sheet-head { padding: 12px 0 4px; }
