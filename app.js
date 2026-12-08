@@ -948,13 +948,15 @@ function detailHtml(e) {
 
     <input class="title-input" id="title" value="${escapeHtml(e.title)}" placeholder="Untitled" aria-label="Title" autocomplete="off">
 
-    <div class="player" id="player">
-      <button class="play" id="play" aria-label="Play">
-        <svg class="icon-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg>
-        <svg class="icon-pause" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="5" width="3.5" height="14" rx="1"/><rect x="13.5" y="5" width="3.5" height="14" rx="1"/></svg>
-      </button>
-      <input type="range" id="seek" min="0" max="${Math.max(1, e.duration).toFixed(2)}" step="0.01" value="0" aria-label="Position">
-      <span class="time" id="time">0:00 / ${fmtDuration(e.duration)}</span>
+    <div class="player-bar">
+      <div class="player" id="player">
+        <button class="play" id="play" aria-label="Play">
+          <svg class="icon-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg>
+          <svg class="icon-pause" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="5" width="3.5" height="14" rx="1"/><rect x="13.5" y="5" width="3.5" height="14" rx="1"/></svg>
+        </button>
+        <input type="range" id="seek" min="0" max="${Math.max(1, e.duration).toFixed(2)}" step="0.01" value="0" aria-label="Position">
+        <span class="time" id="time">0:00 / ${fmtDuration(e.duration)}</span>
+      </div>
     </div>
 
     <div class="detail-status" id="detail-status"></div>
@@ -1278,9 +1280,15 @@ $('#entries').addEventListener('click', (ev) => {
   route();
 });
 
-// A hairline under the sticky header once the note scrolls beneath it.
+// A hairline under the sticky header once the note scrolls beneath it. When the player
+// reaches the header it pins below it, and the hairline moves under the player.
 window.addEventListener('scroll', () => {
-  $('.detail-top')?.classList.toggle('scrolled', window.scrollY > 4);
+  const top = $('.detail-top');
+  if (!top) return;
+  const bar = $('.player-bar');
+  const pinned = Boolean(bar) && bar.getBoundingClientRect().top <= top.getBoundingClientRect().bottom + 0.5;
+  top.classList.toggle('scrolled', window.scrollY > 4 && !pinned);
+  bar?.classList.toggle('pinned', pinned);
 }, { passive: true });
 
 window.addEventListener('hashchange', route);

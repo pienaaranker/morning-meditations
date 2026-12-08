@@ -471,6 +471,22 @@ body[data-rec="paused"] .notice {
 .title-input:focus { outline: none; }
 .title-input::placeholder { color: var(--faint); }
 
+/* Pins below the header (its 44px button, 8px padding and hairline) once you scroll to it,
+   so you can play, pause and seek while reading further down. */
+.player-bar {
+  position: sticky;
+  top: calc(var(--pad-top) + 53px);
+  z-index: 4;
+  margin: -8px calc(-1 * var(--pad-right)) -10px calc(-1 * var(--pad-left));
+  padding: 8px var(--pad-right) 10px var(--pad-left);
+  border-bottom: 1px solid transparent;
+  background: color-mix(in srgb, var(--bg) 94%, transparent);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+  transition: border-color .2s;
+}
+.player-bar.pinned { border-bottom-color: var(--line); }
+
 .player {
   display: flex;
   align-items: center;
