@@ -131,6 +131,10 @@ voices for a year. If voice design isn't available on your key, it falls back to
 *Sadaltager* voice, asked for a British accent. The *In short* summary isn't read; the reading
 starts at the first heading.
 
+To use another voice, open **Settings → Reading aloud** and pick one of Gemini's 30 built-in
+voices (the list is `VOICES` in `narrate.js`). **Hear this voice** plays a short sample first.
+Readings already saved in another voice are made again the next time you play them.
+
 Each section is read separately, so playback starts after the first one rather than the whole
 reading. The finished reading is saved on the phone with the note, so playing it again costs
 nothing. It isn't backed up to GitHub, because it can always be made again. A few minutes of

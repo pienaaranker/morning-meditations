@@ -2,7 +2,7 @@ import * as db from './db.js';
 import { correct, distil, transcribe, DEFAULT_MODEL, MODELS, TranscriptionError } from './gemini.js';
 import * as github from './github.js';
 import { Recorder } from './recorder.js';
-import { narrate, SCRIPT_VERSION, toWav } from './narrate.js';
+import { narrate, NARRATOR, sampleVoice, SCRIPT_VERSION, toWav, VOICES } from './narrate.js';
 import { keepAwake } from './wake.js';
 import { ACCEPT, readFiles } from './import.js';
 import { audioExt, dayKey, dayLabel, escapeHtml, fileStem, fmtClock, fmtDuration, isReadable, longDate, renderMarkdown, shortDate, timeLabel, toLocalInput } from './util.js';
@@ -12,7 +12,7 @@ const $ = (sel, root = document) => root.querySelector(sel);
 // ---------------------------------------------------------------- settings
 
 const SETTINGS_KEY = 'mm.settings';
-const DEFAULTS = { geminiKey: '', model: DEFAULT_MODEL, vocabulary: '', githubRepo: 'pienaaranker/journal', githubToken: '', githubFolder: 'journal' };
+const DEFAULTS = { geminiKey: '', model: DEFAULT_MODEL, vocabulary: '', narratorVoice: NARRATOR, githubRepo: 'pienaaranker/journal', githubToken: '', githubFolder: 'journal' };
 
 function loadSettings() {
   try { return { ...DEFAULTS, ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') }; } catch { return { ...DEFAULTS }; }
@@ -796,6 +796,7 @@ async function startFix(id, note) {
 const narration = {
   id: null,           // the note it belongs to
   basedOn: null,      // the coherent text it reads
+  voice: null,        // the voice reading it
   audio: new Audio(),
   url: null,
   mode: 'parts',      // 'parts' while sections arrive, 'full' for the saved reading
@@ -813,8 +814,15 @@ const narration = {
 // tap, and this keeps the player allowed to continue once the first section arrives.
 const SILENCE = URL.createObjectURL(toWav([new Uint8Array(480)], 24000, 0).blob);
 
+const narratorVoice = () => settings.narratorVoice || NARRATOR;
+
+// A reading is kept only while it matches the text, the script and the chosen voice.
 const savedNarration = (e) => (
-  e?.narration?.blob && e.narration.basedOn === e.coherent?.text && e.narration.script === SCRIPT_VERSION ? e.narration : null);
+  e?.narration?.blob && e.narration.basedOn === e.coherent?.text && e.narration.script === SCRIPT_VERSION
+  && (e.narration.voice ?? NARRATOR) === narratorVoice() ? e.narration : null);
+
+/** Whether the reading in the player belongs to this note as it is now. */
+const isMine = (e) => narration.id === e.id && narration.basedOn === e.coherent?.text && narration.voice === narratorVoice();
 
 function loadAudio(blob) {
   if (narration.url) URL.revokeObjectURL(narration.url);
@@ -827,7 +835,7 @@ function resetNarration(id = null, basedOn = null) {
   narration.controller?.abort();
   narration.audio.pause();
   Object.assign(narration, {
-    id, basedOn, mode: 'parts', parts: [], index: -1, total: 0, controller: null, error: null, loaded: false, waiting: false, wantsToPlay: false,
+    id, basedOn, voice: narratorVoice(), mode: 'parts', parts: [], index: -1, total: 0, controller: null, error: null, loaded: false, waiting: false, wantsToPlay: false,
   });
 }
 
@@ -856,7 +864,7 @@ function toggleNarration() {
     return;
   }
   current.audio.pause(); // only one voice at a time
-  if (narration.id !== e.id || narration.basedOn !== e.coherent.text) resetNarration(e.id, e.coherent.text);
+  if (!isMine(e)) resetNarration(e.id, e.coherent.text);
   narration.wantsToPlay = true;
   narration.error = null;
 
@@ -883,6 +891,7 @@ async function prepareNarration(entry) {
     const full = await Promise.race([
       narrate(entry.coherent.text, {
         apiKey: settings.geminiKey,
+        voice: narration.voice,
         signal: controller.signal,
         onPart: (blob, i, total) => {
           if (narration.controller !== controller) return;
@@ -894,7 +903,9 @@ async function prepareNarration(entry) {
       }),
       new Promise((_, reject) => controller.signal.addEventListener('abort', () => reject(cancelled()), { once: true })),
     ]);
-    const saved = { blob: full.blob, duration: full.duration, basedOn: entry.coherent.text, script: SCRIPT_VERSION, createdAt: Date.now() };
+    const saved = {
+      blob: full.blob, duration: full.duration, basedOn: entry.coherent.text, script: SCRIPT_VERSION, voice: narration.voice, createdAt: Date.now(),
+    };
     await db.updateEntry(entry.id, (e) => (e.coherent?.text === entry.coherent.text ? { narration: saved } : {}));
     if (narration.controller === controller) {
       narration.controller = null;
@@ -941,15 +952,17 @@ narration.audio.addEventListener('ended', () => {
 for (const type of ['play', 'pause']) narration.audio.addEventListener(type, () => paintNarration());
 narration.audio.addEventListener('timeupdate', () => tickNarration());
 
+const voiceLabel = (id) => (id === NARRATOR ? 'A British professor' : id);
+
 function narrationLabel(e) {
-  const mine = narration.id === e.id && narration.basedOn === e.coherent.text;
+  const mine = isMine(e);
   if (mine && narration.error) return `Couldn’t prepare the reading: ${narration.error}`;
   if (mine && narration.mode === 'parts' && (narration.controller || narration.index >= 0)) {
     if (narration.waiting && narration.wantsToPlay) return narration.index < 0 ? 'Preparing the reading…' : 'Preparing the next part…';
     if (narration.index >= 0) return `Part ${narration.index + 1} of ${narration.total}`;
     return 'Preparing the reading…';
   }
-  return savedNarration(e) ? null : 'Read aloud by a British narrator';
+  return savedNarration(e) ? null : narratorVoice() === NARRATOR ? 'Read aloud by a British narrator' : `Read aloud by ${narratorVoice()}`;
 }
 
 function paintNarration() {
@@ -960,7 +973,7 @@ function paintNarration() {
   el.hidden = !show;
   if (!show) return;
 
-  const mine = narration.id === e.id && narration.basedOn === e.coherent.text;
+  const mine = isMine(e);
   const playing = mine && narration.wantsToPlay;
   const label = narrationLabel(e);
   const saved = savedNarration(e);
@@ -1409,8 +1422,17 @@ function formValues() {
   return Object.fromEntries(Object.keys(DEFAULTS).map((k) => [k, (form.elements[k]?.value ?? '').trim()]));
 }
 
+function fillVoiceSelect(select, selected) {
+  select.innerHTML = `<option value="${NARRATOR}">${voiceLabel(NARRATOR)} (designed for this app)</option>
+    <optgroup label="Gemini voices">
+      ${VOICES.map((v) => `<option value="${v.id}">${v.id} (${v.note})</option>`).join('')}
+    </optgroup>`;
+  select.value = selected;
+}
+
 async function openSettings() {
   fillModelSelect(form.elements.model, settings.model);
+  fillVoiceSelect(form.elements.narratorVoice, narratorVoice());
   for (const [k, v] of Object.entries(settings)) if (form.elements[k]) form.elements[k].value = v;
   const info = $('#storage-info');
   const entries = await db.allEntries();
@@ -1427,14 +1449,60 @@ document.addEventListener('click', (ev) => {
 });
 $('#close-settings').addEventListener('click', () => settingsDlg.close('cancel'));
 settingsDlg.addEventListener('close', async () => {
+  stopSample();
   if (settingsDlg.returnValue !== 'save') return;
   const values = formValues();
-  saveSettings({ ...values, model: values.model || DEFAULT_MODEL });
+  const voiceBefore = narratorVoice();
+  saveSettings({ ...values, model: values.model || DEFAULT_MODEL, narratorVoice: values.narratorVoice || NARRATOR });
+  // A reading in the old voice stops; the next Listen reads in the new one.
+  if (narratorVoice() !== voiceBefore) {
+    resetNarration(narration.id, narration.basedOn);
+    paintNarration();
+  }
   // A new key or token is a fresh chance for anything that failed before.
   for (const e of await db.allEntries()) {
     if (e.status === 'error' || e.syncError || e.retryAt) await retryEntry(e.id);
   }
 });
+
+// Hearing a voice before choosing it. Samples are kept while the app is open.
+const samples = new Map();
+const sample = { audio: new Audio(), controller: null };
+
+function stopSample() {
+  sample.controller?.abort();
+  sample.controller = null;
+  sample.audio.pause();
+  $('#hear-voice').textContent = 'Hear this voice';
+}
+
+$('#hear-voice').addEventListener('click', async (ev) => {
+  const voice = form.elements.narratorVoice.value;
+  const apiKey = form.elements.geminiKey.value.trim();
+  if (sample.controller) { stopSample(); return; }
+  if (!apiKey) { toast('Add your Gemini key first.'); return; }
+  current?.audio.pause();
+  narration.wantsToPlay = false;
+  narration.audio.pause();
+  // iPhones only let audio start from a tap, so start a moment of silence now.
+  sample.audio.src = SILENCE;
+  sample.audio.play().catch(() => {});
+  const controller = new AbortController();
+  sample.controller = controller;
+  ev.target.textContent = 'Stop';
+  try {
+    const key = `${voice}\n${apiKey}`;
+    if (!samples.has(key)) samples.set(key, URL.createObjectURL(await sampleVoice(voice, { apiKey, signal: controller.signal })));
+    if (sample.controller !== controller) return;
+    sample.audio.src = samples.get(key);
+    await sample.audio.play();
+  } catch (err) {
+    if (sample.controller === controller && !err.cancelled) toast(`Couldn’t play the voice: ${err.message}`);
+    if (sample.controller === controller) stopSample();
+  }
+});
+sample.audio.addEventListener('ended', () => { if (sample.audio.src !== SILENCE) stopSample(); });
+$('#settings-form').elements.narratorVoice.addEventListener('change', stopSample);
 
 $('#retry-all').addEventListener('click', async () => {
   for (const e of await db.allEntries()) {

@@ -1,6 +1,7 @@
-// Reads the coherent version aloud with Gemini text-to-speech, in the voice of a British
-// professor reading from a book. The voice is designed once from a description and reused;
-// if voice design isn't available, a built-in voice is steered towards the same style.
+// Reads the coherent version aloud with Gemini text-to-speech. By default it's the voice of a
+// British professor reading from a book, designed once from a description and reused (if voice
+// design isn't available, a built-in voice is steered towards the same style). Any of Gemini's
+// built-in voices can be chosen in settings instead.
 import { TranscriptionError } from './gemini.js';
 
 const API = 'https://generativelanguage.googleapis.com/v1beta';
@@ -18,6 +19,23 @@ const STYLE = 'Reading aloud from a book: unhurried, measured and warm.';
 const FALLBACK_VOICE = 'Sadaltager';
 const FALLBACK_STYLE = 'In a cultured British Received Pronunciation accent, like a professor reading aloud from a book '
   + 'in a quiet study: unhurried, measured and warm.';
+
+// The designed narrator, and the default.
+export const NARRATOR = 'narrator';
+
+// Gemini's built-in voices, with Google's description of each.
+export const VOICES = [
+  ['Achernar', 'soft'], ['Achird', 'friendly'], ['Algenib', 'gravelly'], ['Algieba', 'smooth'],
+  ['Alnilam', 'firm'], ['Aoede', 'breezy'], ['Autonoe', 'bright'], ['Callirrhoe', 'easy-going'],
+  ['Charon', 'informative'], ['Despina', 'smooth'], ['Enceladus', 'breathy'], ['Erinome', 'clear'],
+  ['Fenrir', 'excitable'], ['Gacrux', 'mature'], ['Iapetus', 'clear'], ['Kore', 'firm'],
+  ['Laomedeia', 'upbeat'], ['Leda', 'youthful'], ['Orus', 'firm'], ['Puck', 'upbeat'],
+  ['Pulcherrima', 'forward'], ['Rasalgethi', 'informative'], ['Sadachbia', 'lively'], ['Sadaltager', 'knowledgeable'],
+  ['Schedar', 'even'], ['Sulafat', 'warm'], ['Umbriel', 'easy-going'], ['Vindemiatrix', 'gentle'],
+  ['Zephyr', 'bright'], ['Zubenelgenubi', 'casual'],
+].map(([id, note]) => ({ id, note }));
+
+const SAMPLE_TEXT = 'Good morning. This is how your notes will sound when I read them to you.';
 
 const SAMPLE_RATE = 24000; // Gemini TTS: 24 kHz, mono, 16-bit PCM
 const SECTION_GAP_MS = 700;
@@ -137,7 +155,7 @@ export function toWav(pieces, rate = SAMPLE_RATE, gapMs = SECTION_GAP_MS) {
   return { blob: new Blob([header, ...parts], { type: 'audio/wav' }), duration: length / 2 / rate };
 }
 
-async function speakDesigned(text, voice, apiKey, signal, withStyle = true) {
+async function speakInVoice(text, voice, apiKey, signal, withStyle = true) {
   const json = await api('/interactions', {
     apiKey, signal, method: 'POST',
     body: {
@@ -158,23 +176,23 @@ async function speakDesigned(text, voice, apiKey, signal, withStyle = true) {
   return toPcm(base64ToBytes(audio.at(-1).data));
 }
 
-// Request shapes for the built-in voice, newest first; the first one the API accepts is remembered.
+// Request shapes for a built-in voice, newest first; the first one the API accepts is remembered.
 const FALLBACK_REQUESTS = [
-  (text) => ({
-    contents: [{ role: 'user', parts: [{ text, speech_metadata: { style: FALLBACK_STYLE } }] }],
-    generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { voice: FALLBACK_VOICE } } },
+  (text, voice, style) => ({
+    contents: [{ role: 'user', parts: [{ text, speech_metadata: { style } }] }],
+    generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { voice } } },
   }),
-  (text) => ({
-    contents: [{ role: 'user', parts: [{ text: `${FALLBACK_STYLE}\n\n${text}` }] }],
-    generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: FALLBACK_VOICE } } } },
+  (text, voice, style) => ({
+    contents: [{ role: 'user', parts: [{ text: `${style}\n\n${text}` }] }],
+    generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } } },
   }),
 ];
 let fallbackShape = 0;
 
-async function speakBuiltIn(text, apiKey, signal) {
+async function speakBuiltIn(text, voice, style, apiKey, signal) {
   for (;;) {
     try {
-      const json = await api(`/models/${TTS_MODEL}:generateContent`, { apiKey, signal, method: 'POST', body: FALLBACK_REQUESTS[fallbackShape](text) });
+      const json = await api(`/models/${TTS_MODEL}:generateContent`, { apiKey, signal, method: 'POST', body: FALLBACK_REQUESTS[fallbackShape](text, voice, style) });
       const part = json.candidates?.[0]?.content?.parts?.find((p) => (p.inlineData ?? p.inline_data)?.data);
       if (!part) throw new TranscriptionError('Gemini returned no audio');
       return toPcm(base64ToBytes((part.inlineData ?? part.inline_data).data));
@@ -187,20 +205,20 @@ async function speakBuiltIn(text, apiKey, signal) {
 
 let designedUnavailable = false;
 
-/** Speaks one passage. Resolves to { pcm, rate }. */
-async function speak(text, apiKey, signal) {
+/** Speaks one passage in the designed narrator's voice. Resolves to { pcm, rate }. */
+async function speakNarrator(text, apiKey, signal) {
   if (!designedUnavailable) {
     try {
       const voice = await narratorVoice(apiKey, signal);
       try {
-        return await speakDesigned(text, voice, apiKey, signal);
+        return await speakInVoice(text, voice, apiKey, signal);
       } catch (err) {
         if (err.status === 404) {
           // The voice expired (they last a year) or was deleted: design it again.
           saveVoice(null);
-          return await speakDesigned(text, await narratorVoice(apiKey, signal), apiKey, signal);
+          return await speakInVoice(text, await narratorVoice(apiKey, signal), apiKey, signal);
         }
-        if (err.status === 400) return await speakDesigned(text, voice, apiKey, signal, false);
+        if (err.status === 400) return await speakInVoice(text, voice, apiKey, signal, false);
         throw err;
       }
     } catch (err) {
@@ -209,7 +227,29 @@ async function speak(text, apiKey, signal) {
       designedUnavailable = true;
     }
   }
-  return speakBuiltIn(text, apiKey, signal);
+  return speakBuiltIn(text, FALLBACK_VOICE, FALLBACK_STYLE, apiKey, signal);
+}
+
+/** Speaks one passage in `voice`, the designed narrator or a built-in voice. Resolves to { pcm, rate }. */
+async function speak(text, voice, apiKey, signal) {
+  if (!voice || voice === NARRATOR) return speakNarrator(text, apiKey, signal);
+  try {
+    try {
+      return await speakInVoice(text, voice, apiKey, signal);
+    } catch (err) {
+      if (err.status === 400) return await speakInVoice(text, voice, apiKey, signal, false);
+      throw err;
+    }
+  } catch (err) {
+    if (err.cancelled || err.transient) throw err;
+    return speakBuiltIn(text, voice, STYLE, apiKey, signal);
+  }
+}
+
+/** A sentence in `voice`, to hear it before choosing it. Resolves to a WAV blob. */
+export async function sampleVoice(voice, { apiKey, signal }) {
+  const spoken = await speak(SAMPLE_TEXT, voice, apiKey, signal);
+  return toWav([spoken.pcm], spoken.rate, 0).blob;
 }
 
 // ---------------------------------------------------------------- the script
@@ -257,14 +297,14 @@ export function narrationScript(markdown) {
  * Reads the passages one by one. `onPart(wavBlob, index, total)` gets each as soon as it's
  * ready, so playback can start early. Resolves to the whole reading as one WAV.
  */
-export async function narrate(markdown, { apiKey, signal, onPart = () => {} }) {
+export async function narrate(markdown, { apiKey, voice = NARRATOR, signal, onPart = () => {} }) {
   const passages = narrationScript(markdown);
   if (!passages.length) throw new TranscriptionError('There’s nothing to read');
   const pieces = [];
   let rate = SAMPLE_RATE;
   for (const [i, passage] of passages.entries()) {
     if (signal?.aborted) throw cancelledError();
-    const spoken = await speak(passage, apiKey, signal);
+    const spoken = await speak(passage, voice, apiKey, signal);
     rate = spoken.rate;
     pieces.push(spoken.pcm);
     onPart(toWav([spoken.pcm], rate, 0).blob, i, passages.length);
