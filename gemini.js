@@ -38,7 +38,7 @@ Never report or narrate the note itself, as if looking back on it: no "I started
 - Keep every distinct thought, feeling, worry, decision and question. Leave out repetition, filler and false starts.
 - Translate Afrikaans into English. Keep names of people and places as they said them.
 - Don't add advice, interpretation or anything they didn't say.
-- If they mention things they mean to do, end with a "## Intentions" section listing them as "- " bullets. Leave it out if there are none.
+- Things they mean to do stay where they come up, in the flow of their thoughts. Don't gather them into a list or section at the end.
 
 Use only "## " headings, paragraphs, "- " bullets and occasional **bold**. Don't add a title.`;
 
